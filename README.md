@@ -1,5 +1,7 @@
 # WLED Schedule
 
+![WLED Schedule icon](custom_components/wled_schedule/brand/icon.png)
+
 Turn on a WLED controller on holidays or custom dates, apply a preset saved on the controller, and turn the lights off at the end of the scheduled window. Set up and edit schedules in Home Assistant.
 
 ## Install
