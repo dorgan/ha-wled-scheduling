@@ -4,10 +4,21 @@ Turn on a WLED controller on holidays or custom dates, apply a preset saved on t
 
 ## Install
 
-1. Add your controllers to Home Assistant's WLED integration. Save your lighting presets in WLED with the lights on. In Home Assistant, check that each preset appears in the controller's **Preset** entity. [WLED integration documentation](https://www.home-assistant.io/integrations/wled/)
-2. Copy the `wled_schedule` folder into `custom_components` in your Home Assistant configuration directory. Create `custom_components` if needed. The resulting path on Home Assistant OS is `/config/custom_components/wled_schedule/manifest.json`.
-3. Restart Home Assistant.
-4. Open **Settings → Devices & services → Add integration** and search for **WLED Schedule**. The integration targets Home Assistant 2025.12 and later.
+WLED Schedule targets Home Assistant 2025.12 and later. Add your controllers to Home Assistant's WLED integration first. Save your lighting presets in WLED with the lights on and check that they appear in the controller's **Preset** entity. [WLED integration documentation](https://www.home-assistant.io/integrations/wled/)
+
+### Install through Marketplace or HACS
+
+1. Open this repository in your Home Assistant instance. [Open WLED Schedule in Home Assistant](https://my.home-assistant.io/redirect/hacs_repository/?owner=dorgan&repository=ha-wled-scheduling&category=integration)
+2. Add the custom repository and install **WLED Schedule**. If prompted for the repository type, select **Integration**.
+3. Restart Home Assistant. Open **Settings → Devices & services → Add integration** and search for **WLED Schedule**.
+
+To enter the repository manually, go to **Settings → Marketplace → Add from link** on Home Assistant 2026.11 or later. On earlier versions with HACS installed, open **HACS → ⋮ → Custom repositories**. Enter `dorgan/ha-wled-scheduling` in Marketplace or use its full GitHub URL in HACS. [Marketplace instructions](https://www.home-assistant.io/integrations/marketplace/#custom-repositories), [HACS instructions](https://www.hacs.xyz/docs/faq/custom_repositories/)
+
+### Install manually
+
+1. Copy the `wled_schedule` folder into `custom_components` in your Home Assistant configuration directory. Create `custom_components` if needed. The resulting path on Home Assistant OS is `/config/custom_components/wled_schedule/manifest.json`.
+2. Restart Home Assistant.
+3. Open **Settings → Devices & services → Add integration** and search for **WLED Schedule**.
 
 ## Add a schedule
 
