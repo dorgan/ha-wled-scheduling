@@ -1,0 +1,46 @@
+# WLED Schedule
+
+Turn on a WLED controller on holidays or custom dates, apply a preset saved on the controller, and turn the lights off at the end of the scheduled window. Set up and edit schedules in Home Assistant.
+
+## Install
+
+1. Add your controllers to Home Assistant's WLED integration. Save your lighting presets in WLED with the lights on. In Home Assistant, check that each preset appears in the controller's **Preset** entity. [WLED integration documentation](https://www.home-assistant.io/integrations/wled/)
+2. Copy the `wled_schedule` folder into `custom_components` in your Home Assistant configuration directory. Create `custom_components` if needed. The resulting path on Home Assistant OS is `/config/custom_components/wled_schedule/manifest.json`.
+3. Restart Home Assistant.
+4. Open **Settings → Devices & services → Add integration** and search for **WLED Schedule**. The integration targets Home Assistant 2025.12 and later.
+
+## Add a schedule
+
+1. Choose your WLED controller's main light. If your presets change the number of segments, enable **Add 'Main' control even with single LED segment** in the WLED integration's options to keep a single power entity for every preset.
+2. Enter a schedule name and choose a preset from that controller.
+3. Choose **Holiday (every year)**, **Custom dates (every year)**, or **Custom dates (one time)**. Set the on and off times, then save.
+
+Add another schedule for each controller or preset you want to use. To edit or pause a schedule, open its menu on the **WLED Schedule** integration page and choose **Reconfigure** or **Disable**.
+
+| Schedule | Example |
+| --- | --- |
+| Holiday | Choose **Memorial Day (US)** to run every year on the last Monday in May. |
+| Holiday with offsets | Choose **Christmas** and enter a start offset of `-24` to start on December 1. An end offset of `0` includes Christmas Day. |
+| Annual custom dates | Enter `12-28` through `01-03` for a window that repeats across New Year's each year. |
+| One-time custom dates | Pick a date for a party, or pick a start and end date for a weekend. |
+
+Date ranges include both dates and run the selected hours each day. Leave the end date blank for one day. If the off time is earlier than the on time, the lights stay on past midnight. For example, a New Year's Eve schedule set for 5:00 p.m. to 1:00 a.m. ends on January 1. Schedules use Home Assistant's timezone.
+
+When schedules overlap on the same light, the one whose current window started most recently takes precedence. If both windows start together, the schedule created later wins. When the winning window ends, the other active preset resumes. The light turns off after the last active window ends.
+
+After a restart, Home Assistant applies any currently scheduled preset and catches up on missed shutoffs for lights the integration had turned on. If a controller is unavailable at a transition, the integration retries while that preset is still scheduled or its shutoff is pending. Manual changes during a window stay in effect until the next scheduled change or a Home Assistant restart.
+
+### Check a schedule
+
+Create a one-time schedule for today with an on time a few minutes ahead. Select the preset you want to check and choose an off time shortly after. Confirm the controller turns on, displays that preset, and turns off at the end of the window.
+
+## Run the tests
+
+Use Python 3.13 from this directory. The integration tests run Home Assistant Core and simulate WLED's HTTP responses.
+
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install homeassistant==2025.12.5 wled==0.21.0 litellm==1.80.0
+LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m unittest discover -s tests -v
+```
+# ha-wled-scheduling
