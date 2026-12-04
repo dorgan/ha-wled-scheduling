@@ -1,0 +1,10 @@
+{
+  "domain": "wled_schedule",
+  "name": "WLED Schedule",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["wled"],
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "version": "0.1.0"
+}

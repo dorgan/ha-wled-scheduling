@@ -1,0 +1,90 @@
+{
+  "title": "WLED Schedule",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a WLED schedule",
+        "data": {
+          "name": "Schedule name",
+          "light_entity_id": "WLED light",
+          "date_type": "Repeat"
+        }
+      },
+      "reconfigure": {
+        "title": "Edit WLED schedule",
+        "data": {
+          "name": "Schedule name",
+          "light_entity_id": "WLED light",
+          "date_type": "Repeat"
+        }
+      },
+      "holiday": {
+        "title": "Set the holiday and times",
+        "description": "Choose the holiday and which days around it to include. The lights follow the same hours each day.",
+        "data": {
+          "preset": "WLED preset",
+          "on_time": "Turn on at",
+          "off_time": "Turn off at",
+          "holiday": "Holiday",
+          "start_offset": "First day relative to the holiday",
+          "end_offset": "Last day relative to the holiday"
+        },
+        "data_description": {
+          "off_time": "An earlier time turns the lights off the next day.",
+          "start_offset": "Use 0 for the holiday or a negative number for days before it.",
+          "end_offset": "Use 0 for the holiday or a positive number for days after it."
+        }
+      },
+      "annual": {
+        "title": "Set the annual dates and times",
+        "description": "The lights follow the same hours on each date in the range, every year.",
+        "data": {
+          "preset": "WLED preset",
+          "on_time": "Turn on at",
+          "off_time": "Turn off at",
+          "start_date": "First date",
+          "end_date": "Last date"
+        },
+        "data_description": {
+          "off_time": "An earlier time turns the lights off the next day.",
+          "start_date": "Enter a month and day as MM-DD, for example 12-01.",
+          "end_date": "Enter MM-DD. Leave blank for a single date."
+        }
+      },
+      "once": {
+        "title": "Set the one-time dates and times",
+        "description": "The lights follow the same hours on each date in the range.",
+        "data": {
+          "preset": "WLED preset",
+          "on_time": "Turn on at",
+          "off_time": "Turn off at",
+          "start_date": "First date",
+          "end_date": "Last date"
+        },
+        "data_description": {
+          "off_time": "An earlier time turns the lights off the next day.",
+          "end_date": "Leave blank for a single date."
+        }
+      }
+    },
+    "error": {
+      "equal_times": "Choose a different turn-off time.",
+      "invalid_annual_date": "Enter a valid month and day as MM-DD.",
+      "invalid_date": "Choose a valid calendar date.",
+      "invalid_date_type": "Choose how often the schedule repeats.",
+      "invalid_holiday": "Choose a holiday from the list.",
+      "invalid_light": "Choose an available WLED light.",
+      "invalid_offset": "Enter a whole number between -366 and 366.",
+      "invalid_preset": "Choose a preset currently available on this WLED controller.",
+      "invalid_time": "Enter a valid time.",
+      "no_presets": "No presets are available for this light. Check that the controller is online, enable its Preset entity in Home Assistant, and save a preset in WLED.",
+      "required": "Enter a value.",
+      "reversed_dates": "Choose a last date on or after the first date.",
+      "reversed_offsets": "Choose a last day on or after the first day."
+    },
+    "abort": {
+      "no_wled_lights": "No WLED controller lights are available. Add the WLED integration and check that the controller is online. For a controller with multiple segments, enable its main light.",
+      "reconfigure_successful": "WLED schedule updated."
+    }
+  }
+}

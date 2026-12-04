@@ -1,0 +1,181 @@
+"""Exercise the scheduler's calendar and timezone rules without devices."""
+
+import unittest
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from custom_components.wled_schedule.schedule import Schedule, ScheduleValidationError
+
+ZONE = ZoneInfo("America/New_York")
+
+
+def local(value):
+    return datetime.fromisoformat(value).replace(tzinfo=ZONE)
+
+
+def schedule(**values):
+    data = {
+        "name": "Roof lights",
+        "light_entity_id": "light.roof",
+        "preset_entity_id": "select.roof_preset",
+        "preset": "Holiday Chase",
+        "date_type": "holiday",
+        "holiday": "christmas",
+        "on_time": "17:30",
+        "off_time": "22:15:30",
+    }
+    return Schedule.from_data({**data, **values})
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_fixed_holidays_and_weekday_rules(self):
+        holidays = {
+            "valentines_day": "2027-02-14",
+            "memorial_day": "2027-05-31",
+            "independence_day": "2027-07-04",
+            "labor_day": "2027-09-06",
+            "thanksgiving": "2027-11-25",
+            "christmas": "2027-12-25",
+            "new_years_eve": "2027-12-31",
+        }
+        for holiday, day in holidays.items():
+            with self.subTest(holiday=holiday):
+                rule = schedule(holiday=holiday)
+                self.assertIsNotNone(rule.active_window(local(f"{day}T17:30")))
+                self.assertIsNone(rule.active_window(local(f"{day}T22:15:30")))
+        memorial_day = schedule(holiday="memorial_day")
+        self.assertIsNotNone(memorial_day.active_window(local("2028-05-29T19:00")))
+        self.assertIsNone(memorial_day.active_window(local("2028-05-31T19:00")))
+
+    def test_holiday_offsets_cross_the_year_and_use_daily_windows(self):
+        rule = schedule(start_offset=-1.0, end_offset=7.0)
+        self.assertIsNotNone(rule.active_window(local("2026-12-24T19:00")))
+        self.assertIsNone(rule.active_window(local("2026-12-25T12:00")))
+        self.assertIsNotNone(rule.active_window(local("2027-01-01T19:00")))
+        self.assertIsNone(rule.active_window(local("2027-01-02T19:00")))
+
+    def test_one_time_range_turns_off_after_midnight_on_its_last_day(self):
+        rule = schedule(
+            date_type="once",
+            start_date="2026-12-30",
+            end_date="2026-12-31",
+            off_time="01:30",
+        )
+        self.assertIsNone(rule.active_window(local("2026-12-30T01:00")))
+        window = rule.active_window(local("2027-01-01T01:00"))
+        self.assertIsNotNone(window)
+        self.assertEqual(window.start, local("2026-12-31T17:30"))
+        self.assertEqual(window.end, local("2027-01-01T01:30"))
+        self.assertIsNone(rule.active_window(local("2027-01-01T01:30")))
+        self.assertIsNone(rule.next_transition(local("2027-01-01T01:30")))
+
+    def test_annual_range_wraps_and_recurs(self):
+        rule = schedule(date_type="annual", start_date="12-27", end_date="01-02")
+        for day in ("2026-12-27", "2027-01-02", "2027-12-27", "2028-01-02"):
+            self.assertIsNotNone(rule.active_window(local(f"{day}T20:00")))
+        self.assertIsNone(rule.active_window(local("2028-01-03T20:00")))
+
+    def test_leap_day_skips_non_leap_years_and_finds_next_occurrence(self):
+        rule = schedule(date_type="annual", start_date="02-29")
+        self.assertIsNone(rule.active_window(local("2027-02-28T19:00")))
+        self.assertIsNotNone(rule.active_window(local("2028-02-29T19:00")))
+        self.assertEqual(
+            rule.next_transition(local("2096-02-29T23:00")),
+            local("2104-02-29T17:30"),
+        )
+
+    def test_next_transition_returns_exact_time_and_excludes_now(self):
+        rule = schedule(date_type="once", start_date="2026-12-25", on_time="17:30:22")
+        self.assertEqual(
+            rule.next_transition(local("2026-12-25T17:30:21")),
+            local("2026-12-25T17:30:22"),
+        )
+        self.assertEqual(
+            rule.next_transition(local("2026-12-25T17:30:22")),
+            local("2026-12-25T22:15:30"),
+        )
+
+    def test_spring_clock_change_moves_nonexistent_times_forward(self):
+        rule = schedule(
+            date_type="once", start_date="2027-03-14", on_time="02:30", off_time="04:00"
+        )
+        self.assertEqual(
+            rule.next_transition(local("2027-03-14T01:50")),
+            local("2027-03-14T03:30"),
+        )
+        self.assertIsNone(rule.active_window(local("2027-03-14T03:29")))
+        self.assertIsNotNone(rule.active_window(local("2027-03-14T03:30")))
+
+    def test_spring_clock_change_can_collapse_a_window(self):
+        rule = schedule(
+            date_type="once",
+            start_date="2027-03-14",
+            end_date="2027-03-15",
+            on_time="02:30",
+            off_time="03:15",
+        )
+        self.assertIsNone(rule.active_window(local("2027-03-14T03:30")))
+        self.assertEqual(
+            rule.next_transition(local("2027-03-14T01:50")),
+            local("2027-03-15T02:30"),
+        )
+
+    def test_fall_clock_change_runs_repeated_wall_time_once(self):
+        rule = schedule(
+            date_type="once", start_date="2027-11-07", on_time="01:15", off_time="01:45"
+        )
+        end = rule.next_transition(local("2027-11-07T01:25"))
+        self.assertEqual(
+            end.astimezone(timezone.utc), datetime(2027, 11, 7, 5, 45, tzinfo=timezone.utc)
+        )
+        repeated_hour = local("2027-11-07T01:25").replace(fold=1)
+        self.assertIsNone(rule.active_window(repeated_hour))
+        self.assertIsNone(rule.next_transition(repeated_hour))
+
+    def test_next_transition_reports_daily_boundaries_in_overlapping_occurrences(self):
+        rule = schedule(start_offset=-366, end_offset=366)
+        self.assertEqual(
+            rule.next_transition(local("2026-12-24T22:15:30")),
+            local("2026-12-25T17:30"),
+        )
+        self.assertEqual(
+            rule.next_transition(local("2026-12-25T17:30")),
+            local("2026-12-25T22:15:30"),
+        )
+
+    def test_config_validation_identifies_the_field(self):
+        cases = (
+            ({"off_time": "17:30:00"}, "off_time", "equal_times"),
+            ({"on_time": "17:30+01:00"}, "on_time", "invalid_time"),
+            (
+                {"date_type": "annual", "start_date": "02-30"},
+                "start_date",
+                "invalid_annual_date",
+            ),
+            (
+                {"date_type": "once", "start_date": "2026-02-29"},
+                "start_date",
+                "invalid_date",
+            ),
+            (
+                {"date_type": "once", "start_date": "2026-12-25", "end_date": "2026-12-24"},
+                "end_date",
+                "reversed_dates",
+            ),
+            ({"start_offset": 1}, "end_offset", "reversed_offsets"),
+            ({"start_offset": -367}, "start_offset", "invalid_offset"),
+            ({"end_offset": 2.5}, "end_offset", "invalid_offset"),
+            ({"holiday": "unknown"}, "holiday", "invalid_holiday"),
+        )
+        for values, field, code in cases:
+            with self.subTest(values=values):
+                with self.assertRaises(ScheduleValidationError) as error:
+                    schedule(**values)
+                self.assertEqual(
+                    (error.exception.field, error.exception.code), (field, code)
+                )
+
+    def test_preset_name_keeps_device_whitespace(self):
+        rule = schedule(name="  Roof lights  ", preset=" Holiday Chase ")
+        self.assertEqual(rule.name, "Roof lights")
+        self.assertEqual(rule.preset, " Holiday Chase ")

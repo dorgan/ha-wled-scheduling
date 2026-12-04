@@ -1,0 +1,245 @@
+"""Apply the active schedule for each light through Home Assistant actions."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import logging
+
+from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
+from homeassistant.components.select import (
+    ATTR_OPTION,
+    ATTR_OPTIONS,
+    DOMAIN as SELECT_DOMAIN,
+    SERVICE_SELECT_OPTION,
+)
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import DOMAIN
+from .schedule import Schedule
+from .wled import controller_light
+
+_LOGGER = logging.getLogger(__name__)
+_RETRY_INTERVAL = timedelta(minutes=1)
+
+
+@dataclass(frozen=True)
+class ScheduledLight:
+    """A schedule with stable references to the WLED entities it controls."""
+
+    schedule: Schedule
+    light: str
+    preset_select: str
+    created_at: float
+
+
+@dataclass(frozen=True, order=True)
+class ActivePreset:
+    """A winning schedule occurrence, ordered by start time and creation time."""
+
+    started_at: float
+    created_at: float
+    entry_id: str
+    light: str
+    preset: str
+
+
+class Scheduler:
+    """Schedule the next transition and track which lights need to turn off."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self._schedules: dict[str, ScheduledLight] = {}
+        self._applied: dict[str, ActivePreset] = {}
+        self._failures: dict[str, str] = {}
+        self._store: Store[dict[str, str]] = Store(hass, 1, f"{DOMAIN}.active_lights")
+        self._owned: dict[str, str] = {}
+        self._timer: Callable[[], None] | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._running = False
+        self._refresh_requested = False
+
+    async def async_load(self) -> None:
+        """Restore pending shutoffs after a Home Assistant restart."""
+        self._owned = await self._store.async_load() or {}
+
+    @callback
+    def async_start(self, _hass: HomeAssistant) -> None:
+        """Wait until Home Assistant has loaded its configured schedules."""
+        self._running = True
+        self.async_request_refresh()
+
+    @callback
+    def async_stop(self, _event: object) -> None:
+        """Cancel the next transition during shutdown."""
+        self._running = False
+        if self._timer is not None:
+            self._timer()
+            self._timer = None
+
+    @callback
+    def async_set(
+        self, entry_id: str, created_at: float, schedule: Schedule, light: str, preset: str
+    ) -> None:
+        """Add or edit a schedule."""
+        self._schedules[entry_id] = ScheduledLight(schedule, light, preset, created_at)
+        self.async_request_refresh()
+
+    @callback
+    def async_remove(self, entry_id: str) -> None:
+        """Stop following a disabled or removed schedule."""
+        self._schedules.pop(entry_id, None)
+        self.async_request_refresh()
+
+    @callback
+    def async_request_refresh(self, _event: object = None) -> None:
+        """Serialize refreshes so two events cannot send contradictory actions."""
+        if not self._running:
+            return
+        self._refresh_requested = True
+        if self._task is None:
+            self._task = self.hass.async_create_task(
+                self._async_refresh(), f"{DOMAIN} refresh", eager_start=False
+            )
+
+    @callback
+    def _async_timer_elapsed(self, _now: datetime) -> None:
+        self._timer = None
+        self.async_request_refresh()
+
+    async def _async_refresh(self) -> None:
+        try:
+            while self._running and self._refresh_requested:
+                self._refresh_requested = False
+                await self._async_reconcile()
+        finally:
+            self._task = None
+
+    async def _async_reconcile(self) -> None:
+        if self._timer is not None:
+            self._timer()
+            self._timer = None
+
+        now = dt_util.now()
+        next_check: list[datetime] = []
+        desired: dict[str, ActivePreset] = {}
+        for entry_id, target in self._schedules.items():
+            if (transition := target.schedule.next_transition(now)) is not None:
+                next_check.append(transition)
+            if (window := target.schedule.active_window(now)) is not None:
+                active = ActivePreset(
+                    window.start.timestamp(),
+                    target.created_at,
+                    entry_id,
+                    target.light,
+                    target.schedule.preset,
+                )
+                if target.preset_select not in desired or active > desired[target.preset_select]:
+                    desired[target.preset_select] = active
+
+        controllers = self._owned.keys() | desired.keys()
+        for stale in self._failures.keys() - controllers:
+            del self._failures[stale]
+
+        for controller in sorted(controllers):
+            if not self._running or self._refresh_requested:
+                return
+            try:
+                await self._async_apply(controller, desired.get(controller))
+            except (HomeAssistantError, OSError) as err:
+                message = str(err)
+                if self._failures.get(controller) != message:
+                    _LOGGER.warning("WLED schedule could not update controller: %s", message)
+                    self._failures[controller] = message
+                next_check.append(dt_util.utcnow() + _RETRY_INTERVAL)
+            else:
+                self._failures.pop(controller, None)
+
+        if self._running and next_check:
+            transition = min(next_check, key=datetime.timestamp)
+            self._timer = async_track_point_in_utc_time(
+                self.hass, self._async_timer_elapsed, dt_util.as_utc(transition)
+            )
+
+    async def _async_apply(self, controller: str, desired: ActivePreset | None) -> None:
+        if desired is not None and self._applied.get(controller) == desired:
+            return
+
+        registry = er.async_get(self.hass)
+        light = desired.light if desired is not None else self._owned[controller]
+        preset_entry = registry.async_get(controller)
+        reference = preset_entry or registry.async_get(light)
+        light_id = None
+        if reference is not None:
+            target = controller_light(self.hass, registry, reference)
+            if target is None:
+                label = er.async_resolve_entity_id(registry, light) or reference.entity_id
+                raise HomeAssistantError(f"Whole-controller light for {label} is unavailable")
+            light_id = target.entity_id
+
+        if desired is None:
+            self._applied.pop(controller, None)
+            # A removed controller can no longer be controlled safely.
+            if light_id is not None:
+                await self._async_light(SERVICE_TURN_OFF, light_id)
+            owned = self._owned.copy()
+            del owned[controller]
+            await self._store.async_save(owned)
+            self._owned = owned
+            return
+
+        if light_id is None:
+            raise HomeAssistantError("The configured WLED light no longer exists")
+        if preset_entry is None:
+            raise HomeAssistantError("The configured WLED preset selector no longer exists")
+
+        preset_id = preset_entry.entity_id
+        light_state = self._available_state(light_id)
+        preset_state = self._available_state(preset_id, allow_unknown=True)
+        if desired.preset not in preset_state.attributes.get(ATTR_OPTIONS, ()):
+            raise HomeAssistantError(f"Preset {desired.preset!r} is unavailable on {preset_id}")
+
+        # Record the pending shutoff before a command can change the device.
+        if self._owned.get(controller) != light:
+            owned = self._owned | {controller: light}
+            await self._store.async_save(owned)
+            self._owned = owned
+        self._applied.pop(controller, None)
+
+        if light_state.state != STATE_ON:
+            await self._async_light(SERVICE_TURN_ON, light_id)
+        await self.hass.services.async_call(
+            SELECT_DOMAIN,
+            SERVICE_SELECT_OPTION,
+            {ATTR_ENTITY_ID: preset_id, ATTR_OPTION: desired.preset},
+            blocking=True,
+        )
+        self._applied[controller] = desired
+
+    def _available_state(self, entity_id: str, *, allow_unknown: bool = False) -> State:
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state == STATE_UNAVAILABLE or (
+            state.state == STATE_UNKNOWN and not allow_unknown
+        ):
+            raise HomeAssistantError(f"{entity_id} is unavailable")
+        return state
+
+    async def _async_light(self, service: str, entity_id: str) -> None:
+        await self.hass.services.async_call(
+            LIGHT_DOMAIN, service, {ATTR_ENTITY_ID: entity_id}, blocking=True
+        )
