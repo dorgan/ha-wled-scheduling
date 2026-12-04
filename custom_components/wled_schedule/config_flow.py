@@ -171,18 +171,19 @@ class WLEDScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
             offset = selector.NumberSelector(
                 {"min": -MAX_HOLIDAY_OFFSET, "max": MAX_HOLIDAY_OFFSET, "mode": "box"}
             )
+            holidays = selector.SelectSelector(
+                {
+                    "options": [
+                        {"value": key, "label": label} for key, label in HOLIDAYS.items()
+                    ],
+                    "mode": _DROPDOWN,
+                }
+            )
             fields.update(
                 {
-                    vol.Required("holiday"): selector.SelectSelector(
-                        {
-                            "options": [
-                                {"value": key, "label": label}
-                                for key, label in HOLIDAYS.items()
-                            ],
-                            "mode": _DROPDOWN,
-                        }
-                    ),
+                    vol.Required("holiday"): holidays,
                     vol.Optional("start_offset", default=0): offset,
+                    vol.Optional("end_holiday"): holidays,
                     vol.Optional("end_offset", default=0): offset,
                 }
             )

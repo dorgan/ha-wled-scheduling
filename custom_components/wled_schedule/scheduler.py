@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
 
@@ -48,15 +48,21 @@ class ScheduledLight:
     created_at: float
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True)
 class ActivePreset:
-    """A winning schedule occurrence, ordered by start time and creation time."""
+    """A preset to apply during an active schedule occurrence."""
 
     started_at: float
     created_at: float
     entry_id: str
     light: str
     preset: str
+    span_days: int = field(compare=False)
+
+    @property
+    def priority(self) -> tuple[int, float, float, str]:
+        """Prefer shorter occurrences, then later starts and newer schedules."""
+        return -self.span_days, self.started_at, self.created_at, self.entry_id
 
 
 class Scheduler:
@@ -148,8 +154,10 @@ class Scheduler:
                     entry_id,
                     target.light,
                     target.schedule.preset,
+                    window.span_days,
                 )
-                if target.preset_select not in desired or active > desired[target.preset_select]:
+                current = desired.get(target.preset_select)
+                if current is None or active.priority > current.priority:
                     desired[target.preset_select] = active
 
         controllers = self._owned.keys() | desired.keys()

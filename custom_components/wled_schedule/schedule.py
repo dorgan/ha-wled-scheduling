@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from functools import partial
 
+from pyluach.dates import GregorianDate, HebrewDate
+
 DAY = timedelta(days=1)
 MAX_HOLIDAY_OFFSET = 366
 DateRange = tuple[date, date]
@@ -21,31 +23,51 @@ def _weekday_in_month(
     return anchor + timedelta(days=(weekday - anchor.weekday()) % 7)
 
 
-_HOLIDAY_RULES: dict[str, tuple[str, Callable[[int], date]]] = {
-    "new_years_day": ("New Year's Day", lambda year: date(year, 1, 1)),
-    "valentines_day": ("Valentine's Day", lambda year: date(year, 2, 14)),
-    "st_patricks_day": ("St. Patrick's Day", lambda year: date(year, 3, 17)),
-    "memorial_day": (
+def _hanukkah_first_night(year: int) -> date:
+    hebrew_year = GregorianDate(year, 12, 31).to_heb().year
+    # The first night starts on the civil date before the daylight of 25 Kislev.
+    return (HebrewDate(hebrew_year, 9, 25) - 1).to_pydate()
+
+
+@dataclass(frozen=True)
+class _HolidayRule:
+    label: str
+    first_day: Callable[[int], date]
+    additional_days: int = 0
+
+    def shifted_date(self, year: int, offset: int) -> date | None:
+        try:
+            return self.first_day(year) + timedelta(days=offset)
+        except (OverflowError, ValueError):
+            return None
+
+
+_HOLIDAY_RULES = {
+    "new_years_day": _HolidayRule("New Year's Day", lambda year: date(year, 1, 1)),
+    "valentines_day": _HolidayRule("Valentine's Day", lambda year: date(year, 2, 14)),
+    "st_patricks_day": _HolidayRule("St. Patrick's Day", lambda year: date(year, 3, 17)),
+    "memorial_day": _HolidayRule(
         "Memorial Day (US)",
         partial(_weekday_in_month, month=5, day=31, weekday=0, backward=True),
     ),
-    "juneteenth": ("Juneteenth (US)", lambda year: date(year, 6, 19)),
-    "independence_day": ("Independence Day (July 4)", lambda year: date(year, 7, 4)),
-    "labor_day": (
+    "juneteenth": _HolidayRule("Juneteenth (US)", lambda year: date(year, 6, 19)),
+    "independence_day": _HolidayRule("Independence Day (July 4)", lambda year: date(year, 7, 4)),
+    "labor_day": _HolidayRule(
         "Labor Day (US)",
         partial(_weekday_in_month, month=9, day=1, weekday=0),
     ),
-    "halloween": ("Halloween", lambda year: date(year, 10, 31)),
-    "veterans_day": ("Veterans Day (US)", lambda year: date(year, 11, 11)),
-    "thanksgiving": (
+    "halloween": _HolidayRule("Halloween", lambda year: date(year, 10, 31)),
+    "veterans_day": _HolidayRule("Veterans Day (US)", lambda year: date(year, 11, 11)),
+    "thanksgiving": _HolidayRule(
         "Thanksgiving (US)",
         partial(_weekday_in_month, month=11, day=22, weekday=3),
     ),
-    "christmas_eve": ("Christmas Eve", lambda year: date(year, 12, 24)),
-    "christmas": ("Christmas", lambda year: date(year, 12, 25)),
-    "new_years_eve": ("New Year's Eve", lambda year: date(year, 12, 31)),
+    "hanukkah": _HolidayRule("Hanukkah", _hanukkah_first_night, additional_days=7),
+    "christmas_eve": _HolidayRule("Christmas Eve", lambda year: date(year, 12, 24)),
+    "christmas": _HolidayRule("Christmas", lambda year: date(year, 12, 25)),
+    "new_years_eve": _HolidayRule("New Year's Eve", lambda year: date(year, 12, 31)),
 }
-HOLIDAYS = {key: label for key, (label, _) in _HOLIDAY_RULES.items()}
+HOLIDAYS = {key: rule.label for key, rule in _HOLIDAY_RULES.items()}
 
 
 class ScheduleValidationError(ValueError):
@@ -84,23 +106,40 @@ class _AnnualDates:
 
 @dataclass(frozen=True)
 class _HolidayDates:
-    rule: Callable[[int], date]
+    rule: _HolidayRule
     start_offset: int
     end_offset: int
+    end_rule: _HolidayRule | None
 
     def ranges(self, year: int, future: bool) -> Iterator[DateRange]:
-        # An offset of 366 days can reach two calendar years from its anchor.
+        # A shifted start can be two calendar years from its anchor. A range
+        # between holidays can also still be active from the previous year.
+        radius = 3 if self.end_rule is not None else 2
         for anchor_year in range(
-            max(date.min.year, year - 2), min(date.max.year, year + 2) + 1
+            max(date.min.year, year - radius), min(date.max.year, year + radius) + 1
         ):
-            anchor = self.rule(anchor_year)
-            try:
-                yield (
-                    anchor + timedelta(days=self.start_offset),
-                    anchor + timedelta(days=self.end_offset),
-                )
-            except OverflowError:
+            first = self.rule.shifted_date(anchor_year, self.start_offset)
+            if first is None:
                 continue
+            if self.end_rule is None:
+                last = self.rule.shifted_date(
+                    anchor_year, self.end_offset + self.rule.additional_days
+                )
+            else:
+                last = self._next_end(first, self.end_rule)
+            if last is not None:
+                yield first, last
+
+    def _next_end(self, first: date, rule: _HolidayRule) -> date | None:
+        """Find the first adjusted end holiday on or after the adjusted start."""
+        offset = self.end_offset + rule.additional_days
+        for anchor_year in range(
+            max(date.min.year, first.year - 2), min(date.max.year, first.year + 2) + 1
+        ):
+            last = rule.shifted_date(anchor_year, offset)
+            if last is not None and last >= first:
+                return last
+        return None
 
 
 @dataclass(frozen=True)
@@ -109,6 +148,7 @@ class Window:
 
     start: datetime
     end: datetime
+    span_days: int
 
 
 @dataclass(frozen=True)
@@ -178,6 +218,7 @@ class Schedule:
         instant = now.astimezone(timezone.utc)
         overnight = self.off_time < self.on_time
         for first, last in self.dates.ranges(today.year, future):
+            span_days = (last - first).days + 1
             day = max(first, yesterday)
             if not future:
                 last = min(last, today)
@@ -193,7 +234,7 @@ class Schedule:
 
                 # Shifting a time across a spring gap can collapse the window.
                 if start_utc < end_utc and instant < end_utc:
-                    yield Window(start, end)
+                    yield Window(start, end, span_days)
                     if instant < start_utc:
                         break
                 if day == last:
@@ -263,11 +304,18 @@ def _read_dates(data: Mapping[str, object]) -> _OnceDates | _AnnualDates | _Holi
         holiday = data.get("holiday")
         if not isinstance(holiday, str) or holiday not in _HOLIDAY_RULES:
             raise ScheduleValidationError("holiday", "invalid_holiday")
+        rule = _HOLIDAY_RULES[holiday]
+        end_holiday = data.get("end_holiday")
+        end_rule = None
+        if end_holiday not in (None, "", holiday):
+            if not isinstance(end_holiday, str) or end_holiday not in _HOLIDAY_RULES:
+                raise ScheduleValidationError("end_holiday", "invalid_holiday")
+            end_rule = _HOLIDAY_RULES[end_holiday]
         start_offset = _read_offset(data, "start_offset")
         end_offset = _read_offset(data, "end_offset")
-        if end_offset < start_offset:
+        if end_rule is None and end_offset + rule.additional_days < start_offset:
             raise ScheduleValidationError("end_offset", "reversed_offsets")
-        return _HolidayDates(_HOLIDAY_RULES[holiday][1], start_offset, end_offset)
+        return _HolidayDates(rule, start_offset, end_offset, end_rule)
 
     if date_type not in ("once", "annual"):
         raise ScheduleValidationError("date_type", "invalid_date_type")

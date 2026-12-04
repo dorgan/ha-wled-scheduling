@@ -273,6 +273,88 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         await self.advance("2030-12-26T01:00:00")
         self.assertEqual(self.controller.writes[-1], {"on": True})
 
+    async def test_hanukkah_config_flow_schedules_eight_nights_across_new_year(self):
+        self.use_test_clock("2035-12-24T18:00:00")
+        await self.start_home_assistant()
+        entry = await self.configure(
+            {
+                "holiday": "hanukkah",
+                "preset": "Fireworks",
+                "on_time": "18:00:00",
+                "off_time": "01:00:00",
+            }
+        )
+        self.assertEqual(entry.data["start_offset"], 0)
+        self.assertEqual(entry.data["end_offset"], 0)
+        self.assertEqual(self.controller.writes, [])
+
+        # https://www.hebcal.com/holidays/chanukah-2035
+        first_night = datetime(2035, 12, 25, 18, tzinfo=timezone.utc)
+        for day in range(8):
+            on_time = first_night + timedelta(days=day)
+            await self.advance(on_time.isoformat())
+            self.assertEqual(self.hass.states.get(PRESET).state, "Fireworks")
+            await self.advance((on_time + timedelta(hours=7)).isoformat())
+            self.assertFalse(self.controller.on)
+
+        await self.advance((first_night + timedelta(days=8)).isoformat())
+        self.assertEqual(
+            self.controller.writes, [{"on": True}, {"ps": 2}, {"on": False}] * 8
+        )
+
+    async def test_hanukkah_overrides_a_christmas_season_on_the_same_controller(self):
+        self.use_test_clock("2030-11-28T18:00:00")
+        await self.start_home_assistant()
+        await self.configure(
+            {
+                "holiday": "hanukkah",
+                "preset": "Fireworks",
+                "on_time": "17:30:00",
+                "off_time": "22:00:00",
+            },
+            name="Hanukkah",
+        )
+        season = await self.configure(
+            {
+                "holiday": "thanksgiving",
+                "start_offset": 1,
+                "end_holiday": "new_years_eve",
+                "preset": "Candy Cane",
+                "on_time": "18:00:00",
+                "off_time": "23:30:00",
+            },
+            name="Christmas season",
+        )
+        self.assertEqual(season.data["end_holiday"], "new_years_eve")
+        self.assertEqual(self.controller.writes, [])
+
+        await self.advance("2030-11-29T18:00:00")
+        await self.advance("2030-11-29T23:30:00")
+        self.assertEqual(self.controller.writes, [{"on": True}, {"ps": 1}, {"on": False}])
+
+        for day in (20, 21, 27):
+            start = len(self.controller.writes)
+            await self.advance(f"2030-12-{day}T17:30:00")
+            await self.advance(f"2030-12-{day}T18:00:00")
+            self.assertEqual(self.controller.writes[start:], [{"on": True}, {"ps": 2}])
+
+            await self.advance(f"2030-12-{day}T22:00:00")
+            self.assertEqual(self.hass.states.get(PRESET).state, "Candy Cane")
+            self.assertTrue(self.controller.on)
+            self.assertEqual(self.controller.writes[start + 2 :], [{"ps": 1}])
+            await self.advance(f"2030-12-{day}T23:30:00")
+            self.assertFalse(self.controller.on)
+
+        for day in (28, 31):
+            await self.advance(f"2030-12-{day}T18:00:00")
+            self.assertEqual(self.hass.states.get(PRESET).state, "Candy Cane")
+            await self.advance(f"2030-12-{day}T23:30:00")
+            self.assertFalse(self.controller.on)
+
+        start = len(self.controller.writes)
+        await self.advance("2031-01-01T18:00:00")
+        self.assertEqual(len(self.controller.writes), start)
+
     async def test_restart_shuts_off_after_a_missed_transition_and_entity_rename(self):
         self.use_test_clock("2030-12-25T19:00:00")
         await self.start_home_assistant()

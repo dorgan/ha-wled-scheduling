@@ -1,7 +1,7 @@
 """Exercise the scheduler's calendar and timezone rules without devices."""
 
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from custom_components.wled_schedule.schedule import Schedule, ScheduleValidationError
@@ -53,6 +53,45 @@ class ScheduleTests(unittest.TestCase):
         self.assertIsNone(rule.active_window(local("2026-12-25T12:00")))
         self.assertIsNotNone(rule.active_window(local("2027-01-01T19:00")))
         self.assertIsNone(rule.active_window(local("2027-01-02T19:00")))
+
+    def test_hanukkah_follows_the_first_candle_and_lasts_eight_nights(self):
+        rule = schedule(holiday="hanukkah")
+        # First candle dates from https://www.hebcal.com/holidays/chanukah.
+        for date in ("2024-12-25", "2025-12-14", "2026-12-04", "2027-12-24"):
+            with self.subTest(date=date):
+                first = local(f"{date}T17:30")
+                self.assertEqual(rule.next_transition(first - timedelta(days=1)), first)
+                for night in range(8):
+                    start = first + timedelta(days=night)
+                    window = rule.active_window(start)
+                    self.assertIsNotNone(window)
+                    self.assertEqual(window.start, start)
+                    self.assertEqual(window.span_days, 8)
+                self.assertIsNone(rule.active_window(first + timedelta(days=8)))
+
+    def test_hanukkah_offsets_trim_the_first_and_last_nights(self):
+        rule = schedule(holiday="hanukkah", start_offset=2, end_offset=-2)
+        self.assertIsNone(rule.active_window(local("2026-12-05T18:00")))
+        self.assertEqual(rule.active_window(local("2026-12-06T18:00")).span_days, 4)
+        self.assertIsNotNone(rule.active_window(local("2026-12-09T18:00")))
+        self.assertIsNone(rule.active_window(local("2026-12-10T18:00")))
+
+    def test_thanksgiving_to_new_years_eve_moves_each_year(self):
+        rule = schedule(holiday="thanksgiving", start_offset=1, end_holiday="new_years_eve")
+        for year, first, days in ((2026, 27, 35), (2027, 26, 36)):
+            with self.subTest(year=year):
+                start = local(f"{year}-11-{first}T17:30")
+                self.assertEqual(rule.next_transition(start - timedelta(days=1)), start)
+                self.assertEqual(rule.active_window(start).span_days, days)
+                self.assertIsNotNone(rule.active_window(local(f"{year}-12-31T19:00")))
+                self.assertIsNone(rule.active_window(local(f"{year + 1}-01-01T19:00")))
+
+    def test_holiday_range_finds_end_holiday_in_the_following_year(self):
+        rule = schedule(holiday="christmas", end_holiday="new_years_day", end_offset=1)
+        window = rule.active_window(local("2027-01-02T19:00"))
+        self.assertIsNotNone(window)
+        self.assertEqual(window.span_days, 9)
+        self.assertIsNone(rule.active_window(local("2027-01-03T19:00")))
 
     def test_one_time_range_turns_off_after_midnight_on_its_last_day(self):
         rule = schedule(
@@ -166,6 +205,7 @@ class ScheduleTests(unittest.TestCase):
             ({"start_offset": -367}, "start_offset", "invalid_offset"),
             ({"end_offset": 2.5}, "end_offset", "invalid_offset"),
             ({"holiday": "unknown"}, "holiday", "invalid_holiday"),
+            ({"end_holiday": "unknown"}, "end_holiday", "invalid_holiday"),
         )
         for values, field, code in cases:
             with self.subTest(values=values):

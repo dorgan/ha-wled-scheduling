@@ -20,6 +20,14 @@ To enter the repository manually, go to **Settings → Marketplace → Add from 
 2. Restart Home Assistant.
 3. Open **Settings → Devices & services → Add integration** and search for **WLED Schedule**.
 
+### Update an installed copy
+
+- In **Marketplace**, open **WLED Schedule → ⋮ → Refresh information**. Install the update from the repository page or **Settings → Updates**. [Marketplace update instructions](https://www.home-assistant.io/integrations/marketplace/#keeping-installations-up-to-date)
+- In **HACS**, open **WLED Schedule → ⋮ → Update information**, then choose **Redownload** and select the latest available version. [HACS repository controls](https://www.hacs.xyz/docs/use/repositories/dashboard/)
+- For a manual install, replace the `custom_components/wled_schedule` folder with the updated copy.
+
+Restart Home Assistant after updating. Your existing schedule entries stay in Home Assistant.
+
 ## Add a schedule
 
 1. Choose your WLED controller's main light. If your presets change the number of segments, enable **Add 'Main' control even with single LED segment** in the WLED integration's options to keep a single power entity for every preset.
@@ -32,12 +40,14 @@ Add another schedule for each controller or preset you want to use. To edit or p
 | --- | --- |
 | Holiday | Choose **Memorial Day (US)** to run every year on the last Monday in May. |
 | Holiday with offsets | Choose **Christmas** and enter a start offset of `-24` to start on December 1. An end offset of `0` includes Christmas Day. |
+| Range between holidays | Choose **Thanksgiving (US)** as the start holiday, `1` as the start offset, and **New Year's Eve** as the end holiday. An end offset of `0` includes December 31. |
+| Hanukkah | Choose **Hanukkah** and leave both offsets at `0` to run all eight nights. The first night follows the Hebrew calendar. [Hanukkah dates](https://www.hebcal.com/holidays/chanukah) |
 | Annual custom dates | Enter `12-28` through `01-03` for a window that repeats across New Year's each year. |
 | One-time custom dates | Pick a date for a party, or pick a start and end date for a weekend. |
 
-Date ranges include both dates and run the selected hours each day. Leave the end date blank for one day. If the off time is earlier than the on time, the lights stay on past midnight. For example, a New Year's Eve schedule set for 5:00 p.m. to 1:00 a.m. ends on January 1. Schedules use Home Assistant's timezone.
+Date ranges include both dates and run the selected hours each day. Leave the end date blank for a single custom date. For a holiday range, the end uses the next adjusted occurrence of the selected end holiday on or after the adjusted start. Leave the end holiday blank to use the last day of the start holiday. If the off time is earlier than the on time, the lights stay on past midnight. For example, a New Year's Eve schedule set for 5:00 p.m. to 1:00 a.m. ends on January 1. Schedules use Home Assistant's timezone.
 
-When schedules overlap on the same light, the one whose current window started most recently takes precedence. If both windows start together, the schedule created later wins. When the winning window ends, the other active preset resumes. The light turns off after the last active window ends.
+When schedules overlap on the same controller, the schedule covering fewer calendar dates takes precedence. A Hanukkah schedule can override a Christmas season during its active hours. When date spans are equal, the later daily start wins, followed by the more recently created schedule. When the winning window ends, the other active preset resumes. The light turns off after the last active window ends.
 
 After a restart, Home Assistant applies any currently scheduled preset and catches up on missed shutoffs for lights the integration had turned on. If a controller is unavailable at a transition, the integration retries while that preset is still scheduled or its shutoff is pending. Manual changes during a window stay in effect until the next scheduled change or a Home Assistant restart.
 
@@ -51,7 +61,16 @@ Use Python 3.13 from this directory. The integration tests run Home Assistant Co
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/python -m pip install homeassistant==2025.12.5 wled==0.21.0 litellm==1.80.0
+.venv/bin/python -m pip install homeassistant==2025.12.5 wled==0.21.0 litellm==1.80.0 pyluach==2.3.0
 LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m unittest discover -s tests -v
 ```
+
+## Publish a release
+
+1. Set `version` in `custom_components/wled_schedule/manifest.json` to the new stable version, such as `0.2.0`, and push the release commit to `main`.
+2. In GitHub, open **Actions → Release → Run workflow**, keep `main` selected, and start the run.
+3. Open the release link in the run summary. HACS and Marketplace pick up the published GitHub Release and install the integration from its tagged source. [Marketplace release format](https://contributors.home-assistant.io/marketplace/guides/releases/#publish-github-releases), [HACS version detection](https://www.hacs.xyz/docs/publish/start/#versions)
+
+The workflow tests the selected commit before tagging it with the exact manifest version. You can rerun it for that commit to finish or verify publication. Each new release commit needs its own version.
+
 # ha-wled-scheduling

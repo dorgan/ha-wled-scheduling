@@ -20,19 +20,21 @@
       },
       "holiday": {
         "title": "Set the holiday and times",
-        "description": "Choose the holiday and which days around it to include. The lights follow the same hours each day.",
+        "description": "Choose a start holiday. Add an end holiday to schedule a season between two holidays.",
         "data": {
           "preset": "WLED preset",
           "on_time": "Turn on at",
           "off_time": "Turn off at",
-          "holiday": "Holiday",
-          "start_offset": "First day relative to the holiday",
-          "end_offset": "Last day relative to the holiday"
+          "holiday": "Start holiday",
+          "start_offset": "Days from the start holiday",
+          "end_holiday": "End holiday",
+          "end_offset": "Days from the end holiday"
         },
         "data_description": {
           "off_time": "An earlier time turns the lights off the next day.",
-          "start_offset": "Use 0 for the holiday or a negative number for days before it.",
-          "end_offset": "Use 0 for the holiday or a positive number for days after it."
+          "start_offset": "Use 0 for the start holiday's first date. Use a negative number to start earlier or a positive number to start later.",
+          "end_holiday": "Leave blank to end on the start holiday's last date. Hanukkah uses all eight nights when both offsets are 0.",
+          "end_offset": "Use 0 for the end holiday's last date. Use a negative number to finish earlier or a positive number to finish later."
         }
       },
       "annual": {
