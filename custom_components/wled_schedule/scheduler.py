@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import logging
+from zoneinfo import ZoneInfo
 
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.components.select import (
@@ -26,16 +28,18 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DOMAIN, SIGNAL_SCHEDULES_CHANGED
 from .schedule import Schedule
 from .wled import controller_light
 
 _LOGGER = logging.getLogger(__name__)
 _RETRY_INTERVAL = timedelta(minutes=1)
+_WINDOW_LOOKBACK = timedelta(days=2)
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,79 @@ class ActivePreset:
         return -self.span_days, self.started_at, self.created_at, self.entry_id
 
 
+@dataclass(frozen=True)
+class PlannedPreset:
+    """A calendar interval during which a controller has one winning preset."""
+
+    start: datetime
+    end: datetime
+    controller: str
+    light: str
+    preset: str
+    schedule_name: str
+
+
+def _plan_at(
+    schedules: Mapping[str, ScheduledLight], now: datetime
+) -> tuple[dict[str, ActivePreset], datetime | None]:
+    desired: dict[str, ActivePreset] = {}
+    transitions: list[datetime] = []
+    for entry_id, target in schedules.items():
+        if (transition := target.schedule.next_transition(now)) is not None:
+            transitions.append(transition)
+        if (window := target.schedule.active_window(now)) is None:
+            continue
+        active = ActivePreset(
+            window.start.timestamp(),
+            target.created_at,
+            entry_id,
+            target.light,
+            target.schedule.preset,
+            window.span_days,
+        )
+        current = desired.get(target.preset_select)
+        if current is None or active.priority > current.priority:
+            desired[target.preset_select] = active
+    return desired, min(transitions, key=datetime.timestamp, default=None)
+
+
+def _controller_windows(
+    controller: str,
+    schedules: Mapping[str, ScheduledLight],
+    zone: ZoneInfo,
+    start: datetime,
+    end: datetime,
+) -> Iterator[PlannedPreset]:
+    # A nightly window can span midnight. Look back far enough to find the
+    # original start of a window overlapping the query, including clock changes.
+    cursor = start - _WINDOW_LOOKBACK
+    interval_start = cursor
+    current = None
+    while True:
+        desired, next_transition = _plan_at(schedules, cursor.astimezone(zone))
+        winner = desired.get(controller)
+        if winner != current:
+            if current is not None and cursor > start:
+                yield PlannedPreset(
+                    interval_start,
+                    cursor,
+                    controller,
+                    current.light,
+                    current.preset,
+                    schedules[current.entry_id].schedule.name,
+                )
+            if cursor >= end:
+                return
+            current = winner
+            interval_start = cursor
+
+        if next_transition is None:
+            return
+        cursor = next_transition.astimezone(UTC)
+        if current is None and cursor >= end:
+            return
+
+
 class Scheduler:
     """Schedule the next transition and track which lights need to turn off."""
 
@@ -83,6 +160,37 @@ class Scheduler:
     async def async_load(self) -> None:
         """Restore pending shutoffs after a Home Assistant restart."""
         self._owned = await self._store.async_load() or {}
+
+    @callback
+    def planned_windows(self, start: datetime, end: datetime) -> list[PlannedPreset]:
+        """Preview all effective preset intervals overlapping the query."""
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+        if end <= start:
+            return []
+        zone = ZoneInfo(self.hass.config.time_zone)
+        controllers: dict[str, dict[str, ScheduledLight]] = defaultdict(dict)
+        for entry_id, target in self._schedules.items():
+            controllers[target.preset_select][entry_id] = target
+        return sorted(
+            (
+                window
+                for controller, schedules in controllers.items()
+                for window in _controller_windows(controller, schedules, zone, start, end)
+            ),
+            key=lambda window: (window.start, window.controller),
+        )
+
+    @callback
+    def next_planned_window(self, now: datetime) -> PlannedPreset | None:
+        """Return the first active or upcoming calendar interval."""
+        zone = ZoneInfo(self.hass.config.time_zone)
+        desired, transition = _plan_at(self._schedules, now.astimezone(zone))
+        start = now if desired else transition
+        if start is None:
+            return None
+        start = start.astimezone(UTC)
+        windows = self.planned_windows(start, start + timedelta(microseconds=1))
+        return windows[0] if windows else None
 
     @callback
     def async_start(self, _hass: HomeAssistant) -> None:
@@ -104,12 +212,14 @@ class Scheduler:
     ) -> None:
         """Add or edit a schedule."""
         self._schedules[entry_id] = ScheduledLight(schedule, light, preset, created_at)
+        async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
         self.async_request_refresh()
 
     @callback
     def async_remove(self, entry_id: str) -> None:
         """Stop following a disabled or removed schedule."""
         self._schedules.pop(entry_id, None)
+        async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
         self.async_request_refresh()
 
     @callback
@@ -126,6 +236,7 @@ class Scheduler:
     @callback
     def _async_timer_elapsed(self, _now: datetime) -> None:
         self._timer = None
+        async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
         self.async_request_refresh()
 
     async def _async_refresh(self) -> None:
@@ -141,24 +252,8 @@ class Scheduler:
             self._timer()
             self._timer = None
 
-        now = dt_util.now()
-        next_check: list[datetime] = []
-        desired: dict[str, ActivePreset] = {}
-        for entry_id, target in self._schedules.items():
-            if (transition := target.schedule.next_transition(now)) is not None:
-                next_check.append(transition)
-            if (window := target.schedule.active_window(now)) is not None:
-                active = ActivePreset(
-                    window.start.timestamp(),
-                    target.created_at,
-                    entry_id,
-                    target.light,
-                    target.schedule.preset,
-                    window.span_days,
-                )
-                current = desired.get(target.preset_select)
-                if current is None or active.priority > current.priority:
-                    desired[target.preset_select] = active
+        desired, next_transition = _plan_at(self._schedules, dt_util.now())
+        next_check = [next_transition] if next_transition is not None else []
 
         controllers = self._owned.keys() | desired.keys()
         for stale in self._failures.keys() - controllers:

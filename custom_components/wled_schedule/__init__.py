@@ -1,9 +1,10 @@
 """Schedule holiday and custom lighting on existing WLED controllers."""
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.start import async_at_started
 
 from .const import DOMAIN
@@ -19,6 +20,11 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     async_at_started(hass, scheduler.async_start)
     hass.bus.async_listen(EVENT_CORE_CONFIG_UPDATE, scheduler.async_request_refresh)
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, scheduler.async_stop)
+    # The calendar belongs to the integration, not to any individual schedule.
+    hass.async_create_task(
+        async_load_platform(hass, Platform.CALENDAR, DOMAIN, {}, config),
+        "Load WLED Schedule calendar",
+    )
     return True
 
 

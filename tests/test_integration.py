@@ -6,7 +6,7 @@ import json
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 try:
     from homeassistant import loader
@@ -17,10 +17,12 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Home Assistant Core and its WLED client are required") from exc
 
 from homeassistant.bootstrap import async_load_base_functionality
+from homeassistant.components import http
 from homeassistant.components.wled import coordinator
 from homeassistant.config_entries import (
     ConfigEntries,
     ConfigEntry,
+    ConfigEntryDisabler,
     ConfigEntryState,
     SOURCE_RECONFIGURE,
     SOURCE_USER,
@@ -38,6 +40,8 @@ from custom_components.wled_schedule.const import DOMAIN
 LIGHT = "light.roof_main"
 PRESET = "select.roof_preset"
 MAC = "001122334455"
+CALENDAR = "calendar.wled_schedule"
+PRESET_NAMES = ("Candy Cane", "Fireworks")
 
 
 class FakeWLEDResponse:
@@ -66,7 +70,10 @@ class FakeWLEDResponse:
 class FakeWLED:
     """Simulate WLED at its HTTP boundary, underneath the real WLED client."""
 
-    def __init__(self):
+    def __init__(self, *, name="Roof", mac=MAC, presets=PRESET_NAMES):
+        self.name = name
+        self.mac = mac
+        self.presets = presets
         self.on = False
         self.preset = -1
         self.segments = 2
@@ -92,9 +99,9 @@ class FakeWLED:
             return FakeWLEDResponse(
                 {
                     "info": {
-                        "mac": MAC,
+                        "mac": self.mac,
                         "ver": "0.15.0",
-                        "name": "Roof",
+                        "name": self.name,
                         "fs": {},
                         "leds": {"count": 100, "seglc": [1, 1]},
                     },
@@ -104,7 +111,9 @@ class FakeWLED:
                 }
             )
         if method == "GET" and url.path == "/presets.json":
-            return FakeWLEDResponse({"1": {"n": "Candy Cane"}, "2": {"n": "Fireworks"}})
+            return FakeWLEDResponse(
+                {str(index): {"n": name} for index, name in enumerate(self.presets, 1)}
+            )
         if method == "GET" and url.path in {"/json/cfg", "/json/fxdata"}:
             return FakeWLEDResponse({})
         if method == "GET" and url.path == "/json/effects":
@@ -129,12 +138,13 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.config_dir = self.enterContext(TemporaryDirectory())
         self.controller = FakeWLED()
+        self.controllers = {"roof.invalid": self.controller}
         self.hass = None
         self.enterContext(
             patch.object(
                 coordinator,
                 "async_get_clientsession",
-                return_value=SimpleNamespace(request=self.controller.request),
+                return_value=SimpleNamespace(request=self.wled_request),
             )
         )
         self.enterContext(
@@ -149,27 +159,40 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         if self.hass is not None:
             await self.hass.async_stop(force=True)
 
+    def wled_request(self, method, url, **kwargs):
+        return self.controllers[url.host].request(method, url, **kwargs)
+
+    async def add_controller(self, host, controller):
+        self.controllers[host] = controller
+        await self.hass.config_entries.async_add(
+            ConfigEntry(
+                domain="wled",
+                unique_id=controller.mac,
+                data={"host": host},
+                options={},
+                title=controller.name,
+                version=1,
+                minor_version=2,
+                source=SOURCE_USER,
+                discovery_keys={},
+                subentries_data=(),
+            )
+        )
+
     async def start_home_assistant(self):
         hass = self.hass = HomeAssistant(self.config_dir)
         hass.config.skip_pip = True
+        # Register the real calendar views without binding a network listener.
+        self.http_views = {}
+        hass.http = SimpleNamespace(
+            register_view=lambda view: self.http_views.__setitem__(view.name, view)
+        )
+        hass.config.components.add("http")
         loader.async_setup(hass)
         hass.config_entries = ConfigEntries(hass, {})
         await async_load_base_functionality(hass)
         if not hass.config_entries.async_entries("wled"):
-            await hass.config_entries.async_add(
-                ConfigEntry(
-                    domain="wled",
-                    unique_id=MAC,
-                    data={"host": "roof.invalid"},
-                    options={},
-                    title="Roof",
-                    version=1,
-                    minor_version=2,
-                    source=SOURCE_USER,
-                    discovery_keys={},
-                    subentries_data=(),
-                )
-            )
+            await self.add_controller("roof.invalid", self.controller)
         else:
             self.assertTrue(await async_setup_component(hass, DOMAIN, {}))
         await hass.async_start()
@@ -197,7 +220,14 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
 
     async def configure(
-        self, timing, *, name="Holiday roof", light=LIGHT, date_type="holiday", entry=None
+        self,
+        timing,
+        *,
+        name="Holiday roof",
+        light=LIGHT,
+        date_type="holiday",
+        entry=None,
+        presets=PRESET_NAMES,
     ):
         context = {"source": SOURCE_USER}
         if entry is not None:
@@ -210,7 +240,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["step_id"], date_type)
         preset_options = result["data_schema"].schema["preset"].config["options"]
-        self.assertEqual(preset_options, ["Candy Cane", "Fireworks"])
+        self.assertCountEqual(preset_options, presets)
         result = await manager.async_configure(result["flow_id"], timing)
         await self.hass.async_block_till_done()
         if entry is not None:
@@ -220,6 +250,209 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
         self.assertEqual(result["result"].state, ConfigEntryState.LOADED)
         return result["result"]
+
+    async def calendar_events(self, start, end):
+        result = await self.hass.services.async_call(
+            "calendar",
+            "get_events",
+            {"entity_id": CALENDAR, "start_date_time": start, "end_date_time": end},
+            blocking=True,
+            return_response=True,
+        )
+        return result[CALENDAR]["events"]
+
+    async def test_dashboard_calendar_shows_effective_presets_for_each_controller(self):
+        self.use_test_clock("2030-12-20T17:00:00")
+        self.controller.presets = ("Winter", "Hanukkah")
+        await self.start_home_assistant()
+        patio = FakeWLED(name="Patio", mac="001122334466")
+        await self.add_controller("patio.invalid", patio)
+        await self.hass.async_block_till_done()
+        await self.configure(
+            {
+                "holiday": "hanukkah",
+                "preset": "Hanukkah",
+                "on_time": "19:00:00",
+                "off_time": "21:00:00",
+            },
+            name="Hanukkah lights",
+            presets=self.controller.presets,
+        )
+        await self.configure(
+            {
+                "holiday": "thanksgiving",
+                "start_offset": 1,
+                "end_holiday": "new_years_eve",
+                "preset": "Winter",
+                "on_time": "17:30:00",
+                "off_time": "01:00:00",
+            },
+            name="Winter lights",
+            presets=self.controller.presets,
+        )
+        await self.configure(
+            {
+                "start_date": "2030-12-20",
+                "preset": "Candy Cane",
+                "on_time": "20:00:00",
+                "off_time": "21:30:00",
+            },
+            name="Patio schedule",
+            light="light.patio_main",
+            date_type="once",
+        )
+
+        start = "2030-12-20T18:00:00+00:00"
+        end = "2030-12-21T00:00:00+00:00"
+        events = await self.calendar_events(start, end)
+        self.assertEqual(
+            [(event["summary"], event["start"], event["end"]) for event in events],
+            [
+                (
+                    "Roof · Winter",
+                    "2030-12-20T17:30:00+00:00",
+                    "2030-12-20T19:00:00+00:00",
+                ),
+                (
+                    "Roof · Hanukkah",
+                    "2030-12-20T19:00:00+00:00",
+                    "2030-12-20T21:00:00+00:00",
+                ),
+                (
+                    "Patio · Candy Cane",
+                    "2030-12-20T20:00:00+00:00",
+                    "2030-12-20T21:30:00+00:00",
+                ),
+                (
+                    "Roof · Winter",
+                    "2030-12-20T21:00:00+00:00",
+                    "2030-12-21T01:00:00+00:00",
+                ),
+            ],
+        )
+        self.assertEqual(
+            [event["description"] for event in events],
+            ["Winter lights", "Hanukkah lights", "Patio schedule", "Winter lights"],
+        )
+
+        request = MagicMock(query={"start": start, "end": end}, app={http.KEY_HASS: self.hass})
+        request.__getitem__.side_effect = {
+            http.KEY_HASS_USER: SimpleNamespace(
+                permissions=SimpleNamespace(
+                    check_entity=lambda entity_id, _: entity_id == CALENDAR
+                )
+            )
+        }.__getitem__
+        response = await self.http_views["api:calendars:calendar"].get(request, CALENDAR)
+        self.assertEqual(response.status, 200)
+        dashboard_events = json.loads(response.text)
+        self.assertEqual(
+            [(e["summary"], e["start"]["dateTime"], e["end"]["dateTime"]) for e in dashboard_events],
+            [(e["summary"], e["start"], e["end"]) for e in events],
+        )
+        self.assertEqual(self.controller.writes, [])
+        self.assertEqual(patio.writes, [])
+
+        for time in (
+            "2030-12-20T17:30:00",
+            "2030-12-20T19:00:00",
+            "2030-12-20T20:00:00",
+            "2030-12-20T21:00:00",
+            "2030-12-20T21:30:00",
+            "2030-12-21T01:00:00",
+        ):
+            await self.advance(time)
+        self.assertEqual(
+            self.controller.writes, [{"on": True}, {"ps": 1}, {"ps": 2}, {"ps": 1}, {"on": False}]
+        )
+        self.assertEqual(patio.writes, [{"on": True}, {"ps": 1}, {"on": False}])
+
+    async def test_calendar_reflects_schedule_edits_and_disabled_entries(self):
+        self.use_test_clock("2030-12-25T17:00:00")
+        await self.start_home_assistant()
+        timing = {
+            "holiday": "christmas",
+            "preset": "Candy Cane",
+            "on_time": "18:00:00",
+            "off_time": "23:00:00",
+        }
+        entry = await self.configure(timing)
+        start = "2030-12-25T17:00:00+00:00"
+        end = "2030-12-26T00:00:00+00:00"
+        self.assertEqual(
+            [event["summary"] for event in await self.calendar_events(start, end)],
+            ["Roof · Candy Cane"],
+        )
+
+        await self.configure(
+            timing | {"preset": "Fireworks"}, name="Updated schedule", entry=entry
+        )
+        self.assertEqual(
+            [event["summary"] for event in await self.calendar_events(start, end)],
+            ["Roof · Fireworks"],
+        )
+
+        await self.hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(await self.calendar_events(start, end), [])
+
+        await self.hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+        await self.hass.async_block_till_done()
+        self.assertEqual(
+            [event["summary"] for event in await self.calendar_events(start, end)],
+            ["Roof · Fireworks"],
+        )
+
+        await self.hass.config_entries.async_remove(entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual(await self.calendar_events(start, end), [])
+        self.assertEqual(self.controller.writes, [])
+
+    async def test_calendar_subscription_pushes_schedule_edits(self):
+        self.use_test_clock("2030-12-25T17:00:00")
+        await self.start_home_assistant()
+        timing = {
+            "holiday": "christmas",
+            "preset": "Candy Cane",
+            "on_time": "18:00:00",
+            "off_time": "23:00:00",
+        }
+        entry = await self.configure(timing)
+        subscription = self.hass.data["websocket_api"].get("calendar/event/subscribe")
+        if subscription is None:
+            self.skipTest("This Core version reads dashboard events over HTTP")
+
+        messages = asyncio.Queue()
+        connection = SimpleNamespace(
+            user=SimpleNamespace(
+                permissions=SimpleNamespace(check_entity=lambda entity_id, _: entity_id == CALENDAR)
+            ),
+            subscriptions={},
+            send_result=lambda _: None,
+            send_message=messages.put_nowait,
+        )
+        subscribe, _ = subscription
+        subscribe(
+            self.hass,
+            connection,
+            {
+                "id": 1,
+                "entity_id": CALENDAR,
+                "start": datetime(2030, 12, 25, 17, tzinfo=timezone.utc),
+                "end": datetime(2030, 12, 26, tzinfo=timezone.utc),
+            },
+        )
+        try:
+            initial = await asyncio.wait_for(messages.get(), 2)
+            self.assertEqual(initial["event"]["events"][0]["summary"], "Roof · Candy Cane")
+            await self.configure(timing | {"preset": "Fireworks"}, entry=entry)
+            updated = await asyncio.wait_for(messages.get(), 2)
+            self.assertEqual(updated["event"]["events"][0]["summary"], "Roof · Fireworks")
+        finally:
+            if unsubscribe := connection.subscriptions.get(1):
+                unsubscribe()
 
     async def test_overlap_reconfigure_and_manual_control(self):
         self.use_test_clock("2030-12-25T17:00:00")

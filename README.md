@@ -57,6 +57,20 @@ After a restart, Home Assistant applies any currently scheduled preset and catch
 
 Create a one-time schedule for today with an on time a few minutes ahead. Select the preset you want to check and choose an off time shortly after. Confirm the controller turns on, displays that preset, and turns off at the end of the window.
 
+## Show schedules on a dashboard
+
+Edit a dashboard, add Home Assistant's **Calendar** card, and select **WLED Schedule**. Use the list view to see the next seven days, or switch to the month view for a wider look. [Home Assistant Calendar card](https://www.home-assistant.io/dashboards/calendar/)
+
+```yaml
+type: calendar
+title: WLED light schedule
+initial_view: listWeek
+entities:
+  - calendar.wled_schedule
+```
+
+Each event shows the controller, preset, and scheduled start and end times. When a holiday overrides another schedule, the calendar shows the time each preset is scheduled to run. Edit schedules through the **WLED Schedule** integration in **Settings → Devices & services**.
+
 ## Run the tests
 
 Use Python 3.13 from this directory. The integration tests run Home Assistant Core and simulate WLED's HTTP responses.
