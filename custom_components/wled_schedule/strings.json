@@ -7,7 +7,12 @@
         "data": {
           "name": "Schedule name",
           "light_entity_id": "WLED light",
-          "date_type": "Repeat"
+          "date_type": "Repeat",
+          "start_event": "Turn on",
+          "end_event": "Turn off"
+        },
+        "data_description": {
+          "start_event": "For Home Assistant automation, use the Activate schedule action on a scheduled date."
         }
       },
       "reconfigure": {
@@ -15,11 +20,16 @@
         "data": {
           "name": "Schedule name",
           "light_entity_id": "WLED light",
-          "date_type": "Repeat"
+          "date_type": "Repeat",
+          "start_event": "Turn on",
+          "end_event": "Turn off"
+        },
+        "data_description": {
+          "start_event": "For Home Assistant automation, use the Activate schedule action on a scheduled date."
         }
       },
       "holiday": {
-        "title": "Set the holiday and times",
+        "title": "Set the holiday schedule",
         "description": "Choose a start holiday. Add an end holiday to schedule a season between two holidays.",
         "data": {
           "preset": "WLED preset",
@@ -38,8 +48,8 @@
         }
       },
       "annual": {
-        "title": "Set the annual dates and times",
-        "description": "The lights follow the same hours on each date in the range, every year.",
+        "title": "Set the annual schedule",
+        "description": "The schedule runs on each date in the range every year.",
         "data": {
           "preset": "WLED preset",
           "on_time": "Turn on at",
@@ -54,8 +64,8 @@
         }
       },
       "once": {
-        "title": "Set the one-time dates and times",
-        "description": "The lights follow the same hours on each date in the range.",
+        "title": "Set the one-time schedule",
+        "description": "The schedule runs on each date in the range.",
         "data": {
           "preset": "WLED preset",
           "on_time": "Turn on at",
@@ -70,10 +80,12 @@
       }
     },
     "error": {
+      "equal_events": "Choose a different event to turn off the lights.",
       "equal_times": "Choose a different turn-off time.",
       "invalid_annual_date": "Enter a valid month and day as MM-DD.",
       "invalid_date": "Choose a valid calendar date.",
       "invalid_date_type": "Choose how often the schedule repeats.",
+      "invalid_event": "Choose an event from the list.",
       "invalid_holiday": "Choose a holiday from the list.",
       "invalid_light": "Choose an available WLED light.",
       "invalid_offset": "Enter a whole number between -366 and 366.",
@@ -87,6 +99,49 @@
     "abort": {
       "no_wled_lights": "No WLED controller lights are available. Add the WLED integration and check that the controller is online. For a controller with multiple segments, enable its main light.",
       "reconfigure_successful": "WLED schedule updated."
+    }
+  },
+  "selector": {
+    "timing_event": {
+      "options": {
+        "time": "Fixed time",
+        "sunset": "Sunset",
+        "sunrise": "Sunrise",
+        "automation": "Home Assistant automation"
+      }
+    }
+  },
+  "exceptions": {
+    "schedule_entry_invalid": {
+      "message": "Select a WLED Schedule entry."
+    },
+    "schedule_entry_unavailable": {
+      "message": "The WLED schedule {schedule} is unavailable."
+    },
+    "schedule_requires_automation": {
+      "message": "Set Turn on to Home Assistant automation on the WLED schedule first."
+    }
+  },
+  "services": {
+    "activate": {
+      "name": "Activate schedule",
+      "description": "Start an automation-triggered WLED schedule on a scheduled date.",
+      "fields": {
+        "entry_id": {
+          "name": "Schedule",
+          "description": "The WLED schedule configured to start from a Home Assistant automation."
+        }
+      }
+    },
+    "deactivate": {
+      "name": "Deactivate schedule",
+      "description": "End the current run of an automation-triggered WLED schedule.",
+      "fields": {
+        "entry_id": {
+          "name": "Schedule",
+          "description": "The WLED schedule configured to start from a Home Assistant automation."
+        }
+      }
     }
   }
 }

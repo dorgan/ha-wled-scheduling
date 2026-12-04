@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 try:
     from homeassistant import loader
@@ -31,11 +32,19 @@ from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from custom_components.wled_schedule import scheduler
-from custom_components.wled_schedule.const import DOMAIN
+from custom_components.wled_schedule.const import (
+    CONF_END_EVENT,
+    CONF_START_EVENT,
+    DOMAIN,
+    EVENT_AUTOMATION,
+    EVENT_SUNSET,
+    EVENT_TIME,
+)
 
 LIGHT = "light.roof_main"
 PRESET = "select.roof_preset"
@@ -228,6 +237,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         date_type="holiday",
         entry=None,
         presets=PRESET_NAMES,
+        events=None,
     ):
         context = {"source": SOURCE_USER}
         if entry is not None:
@@ -235,11 +245,20 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         manager = self.hass.config_entries.flow
         result = await manager.async_init(DOMAIN, context=context)
         self.assertEqual(result["step_id"], context["source"])
+        events = events or {}
         result = await manager.async_configure(
-            result["flow_id"], {"name": name, "light_entity_id": light, "date_type": date_type}
+            result["flow_id"],
+            {"name": name, "light_entity_id": light, "date_type": date_type} | events,
         )
         self.assertEqual(result["step_id"], date_type)
-        preset_options = result["data_schema"].schema["preset"].config["options"]
+        fields = result["data_schema"].schema
+        self.assertEqual(
+            "on_time" in fields, events.get(CONF_START_EVENT, EVENT_TIME) == EVENT_TIME
+        )
+        self.assertEqual(
+            "off_time" in fields, events.get(CONF_END_EVENT, EVENT_TIME) == EVENT_TIME
+        )
+        preset_options = fields["preset"].config["options"]
         self.assertCountEqual(preset_options, presets)
         result = await manager.async_configure(result["flow_id"], timing)
         await self.hass.async_block_till_done()
@@ -260,6 +279,155 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             return_response=True,
         )
         return result[CALENDAR]["events"]
+
+    async def test_sunset_reconfiguration_updates_calendar_and_nested_presets(self):
+        self.use_test_clock("2030-12-20T22:00:00")
+        tracker = self.enterContext(
+            patch.object(
+                scheduler,
+                "async_track_point_in_utc_time",
+                wraps=scheduler.async_track_point_in_utc_time,
+            )
+        )
+        await self.start_home_assistant()
+        zone = ZoneInfo("America/Los_Angeles")
+        self.addCleanup(dt_util.set_default_time_zone, dt_util.DEFAULT_TIME_ZONE)
+        await self.hass.config.async_update(
+            latitude=34.05, longitude=-118.25, time_zone=zone.key
+        )
+        local_day = datetime(2030, 12, 20, tzinfo=zone)
+        sunset = get_astral_event_date(self.hass, EVENT_SUNSET, local_day.date())
+        self.assertIsNotNone(sunset)
+        self.assertNotEqual(sunset.date(), local_day.date())
+        start = self.now.isoformat()
+        end = (local_day + timedelta(days=1)).astimezone(timezone.utc).isoformat()
+        winter = {
+            "holiday": "thanksgiving",
+            "start_offset": 1,
+            "end_holiday": "new_years_eve",
+            "preset": "Candy Cane",
+            "off_time": "23:00:00",
+        }
+        entry = await self.configure(winter | {"on_time": "16:00:00"}, name="Winter")
+        # A config entry saved before solar schedules had no event fields.
+        self.hass.config_entries.async_update_entry(
+            entry,
+            data={
+                key: value
+                for key, value in entry.data.items()
+                if key not in {CONF_START_EVENT, CONF_END_EVENT}
+            },
+        )
+        await self.hass.async_block_till_done()
+        events = await self.calendar_events(start, end)
+        fixed_start = local_day.replace(hour=16).astimezone(timezone.utc)
+        self.assertEqual(events[0]["start"], fixed_start.isoformat())
+
+        updated = await self.configure(
+            winter, entry=entry, name="Winter", events={CONF_START_EVENT: EVENT_SUNSET}
+        )
+        self.assertEqual(updated.entry_id, entry.entry_id)
+        self.assertEqual(updated.data[CONF_START_EVENT], EVENT_SUNSET)
+        self.assertNotIn("on_time", updated.data)
+        await self.configure(
+            {
+                "start_date": local_day.date().isoformat(),
+                "preset": "Fireworks",
+                "on_time": "19:00:00",
+                "off_time": "21:00:00",
+            },
+            date_type="once",
+            name="Evening overlay",
+        )
+        overlay_start, overlay_end, winter_end = (
+            local_day.replace(hour=hour).astimezone(timezone.utc)
+            for hour in (19, 21, 23)
+        )
+        events = await self.calendar_events(start, end)
+        self.assertEqual(
+            [(event["summary"], event["start"], event["end"]) for event in events],
+            [
+                ("Roof · Candy Cane", sunset.isoformat(), overlay_start.isoformat()),
+                ("Roof · Fireworks", overlay_start.isoformat(), overlay_end.isoformat()),
+                ("Roof · Candy Cane", overlay_end.isoformat(), winter_end.isoformat()),
+            ],
+        )
+        await self.advance((sunset - timedelta(seconds=1)).isoformat())
+        self.assertEqual(self.controller.writes, [])
+        for transition in (sunset, overlay_start, overlay_end, winter_end):
+            self.assertEqual(tracker.call_args.args[-1], transition)
+            await self.advance(transition.isoformat())
+        self.assertEqual(
+            self.controller.writes, [{"on": True}, {"ps": 1}, {"ps": 2}, {"ps": 1}, {"on": False}]
+        )
+
+    async def test_home_assistant_automation_controls_a_date_limited_schedule(self):
+        self.use_test_clock("2030-12-24T18:00:00")
+        await self.start_home_assistant()
+        entry = await self.configure(
+            {"start_date": "2030-12-25", "preset": "Fireworks", "off_time": "23:00:00"},
+            date_type="once",
+            name="Event lights",
+            events={CONF_START_EVENT: EVENT_AUTOMATION},
+        )
+        self.assertNotIn("on_time", entry.data)
+        data = {"entry_id": entry.entry_id}
+        event_type = "test_wled_lights_event"
+        self.assertTrue(
+            await async_setup_component(
+                self.hass,
+                "automation",
+                {
+                    "automation": [
+                        {
+                            "id": "test_wled_event",
+                            "alias": "Start event lights",
+                            "triggers": [{"trigger": "event", "event_type": event_type}],
+                            "actions": [{"action": f"{DOMAIN}.activate", "data": data}],
+                        }
+                    ]
+                },
+            )
+        )
+        await self.hass.async_block_till_done()
+        await self.hass.services.async_call(DOMAIN, "activate", data, blocking=True)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.controller.writes, [])
+        start = "2030-12-25T00:00:00+00:00"
+        end = "2030-12-26T00:00:00+00:00"
+        self.assertEqual(await self.calendar_events(start, end), [])
+
+        await self.advance("2030-12-25T18:00:00")
+        self.hass.bus.async_fire(event_type)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.controller.writes, [{"on": True}, {"ps": 2}])
+        events = await self.calendar_events(start, end)
+        self.assertEqual(
+            [(event["summary"], event["start"], event["end"]) for event in events],
+            [("Roof · Fireworks", "2030-12-25T18:00:00+00:00", "2030-12-25T23:00:00+00:00")],
+        )
+
+        await self.advance("2030-12-25T19:00:00")
+        await self.hass.async_stop()
+        self.hass = None
+        await self.start_home_assistant()
+        self.assertTrue(self.controller.on)
+        self.assertNotIn({"on": False}, self.controller.writes)
+        self.assertEqual(await self.calendar_events(start, end), events)
+        writes_after_restart = len(self.controller.writes)
+
+        await self.hass.services.async_call(DOMAIN, "deactivate", data, blocking=True)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.controller.writes[-1], {"on": False})
+
+        await self.advance("2030-12-25T20:00:00")
+        await self.hass.services.async_call(DOMAIN, "activate", data, blocking=True)
+        await self.hass.async_block_till_done()
+        await self.advance("2030-12-25T23:00:00")
+        self.assertEqual(
+            self.controller.writes[writes_after_restart:],
+            [{"on": False}, {"on": True}, {"ps": 2}, {"on": False}],
+        )
 
     async def test_dashboard_calendar_shows_effective_presets_for_each_controller(self):
         self.use_test_clock("2030-12-20T17:00:00")

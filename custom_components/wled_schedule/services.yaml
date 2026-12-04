@@ -1,0 +1,15 @@
+activate:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: wled_schedule
+
+deactivate:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: wled_schedule

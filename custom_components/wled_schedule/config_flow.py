@@ -13,7 +13,15 @@ from homeassistant.config_entries import SOURCE_RECONFIGURE, ConfigFlow, ConfigF
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.helpers import entity_registry as er, selector
 
-from .const import DOMAIN
+from .const import (
+    CONF_END_EVENT,
+    CONF_START_EVENT,
+    DOMAIN,
+    EVENT_AUTOMATION,
+    EVENT_SUNRISE,
+    EVENT_SUNSET,
+    EVENT_TIME,
+)
 from .schedule import HOLIDAYS, MAX_HOLIDAY_OFFSET, Schedule, ScheduleValidationError
 from .wled import WLED_DOMAIN, controller_light
 
@@ -23,6 +31,8 @@ _DATE_TYPES = [
     {"value": "once", "label": "Custom dates (one time)"},
 ]
 _DROPDOWN = selector.SelectSelectorMode.DROPDOWN
+_END_EVENTS = [EVENT_TIME, EVENT_SUNSET, EVENT_SUNRISE]
+_START_EVENTS = [*_END_EVENTS, EVENT_AUTOMATION]
 
 
 class WLEDScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -60,12 +70,16 @@ class WLEDScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
             name = user_input["name"].strip()
             light = lights.get(user_input["light_entity_id"])
             preset_entry = self._preset_entry(registry, light) if light else None
+            start_event = user_input[CONF_START_EVENT]
+            end_event = user_input[CONF_END_EVENT]
             if not name:
                 errors = {"name": "required"}
             elif light is None:
                 errors = {"light_entity_id": "invalid_light"}
             elif preset_entry is None or not self._preset_options(preset_entry):
                 errors = {"light_entity_id": "no_presets"}
+            elif start_event == end_event and start_event != EVENT_TIME:
+                errors = {CONF_END_EVENT: "equal_events"}
             else:
                 date_type = user_input["date_type"]
                 self._target_data = {
@@ -75,6 +89,8 @@ class WLEDScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
                     "preset_entity_id": preset_entry.entity_id,
                     "preset_registry_id": preset_entry.id,
                     "date_type": date_type,
+                    CONF_START_EVENT: start_event,
+                    CONF_END_EVENT: end_event,
                 }
                 return await self._async_timing(date_type)
 
@@ -102,6 +118,20 @@ class WLEDScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
                         ),
                         vol.Required("date_type", default="holiday"): selector.SelectSelector(
                             {"options": _DATE_TYPES, "mode": _DROPDOWN}
+                        ),
+                        vol.Required(CONF_START_EVENT, default=EVENT_TIME): selector.SelectSelector(
+                            {
+                                "options": _START_EVENTS,
+                                "mode": _DROPDOWN,
+                                "translation_key": "timing_event",
+                            }
+                        ),
+                        vol.Required(CONF_END_EVENT, default=EVENT_TIME): selector.SelectSelector(
+                            {
+                                "options": _END_EVENTS,
+                                "mode": _DROPDOWN,
+                                "translation_key": "timing_event",
+                            }
                         ),
                     }
                 ),
@@ -164,9 +194,11 @@ class WLEDScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
             vol.Required("preset"): selector.SelectSelector(
                 {"options": presets, "mode": _DROPDOWN}
             ),
-            vol.Required("on_time", default="18:00:00"): selector.TimeSelector(),
-            vol.Required("off_time", default="23:00:00"): selector.TimeSelector(),
         }
+        if self._target_data[CONF_START_EVENT] == EVENT_TIME:
+            fields[vol.Required("on_time", default="18:00:00")] = selector.TimeSelector()
+        if self._target_data[CONF_END_EVENT] == EVENT_TIME:
+            fields[vol.Required("off_time", default="23:00:00")] = selector.TimeSelector()
         if date_type == "holiday":
             offset = selector.NumberSelector(
                 {"min": -MAX_HOLIDAY_OFFSET, "max": MAX_HOLIDAY_OFFSET, "mode": "box"}

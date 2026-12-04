@@ -1,7 +1,7 @@
 """Exercise the scheduler's calendar and timezone rules without devices."""
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from custom_components.wled_schedule.schedule import Schedule, ScheduleValidationError
@@ -171,6 +171,86 @@ class ScheduleTests(unittest.TestCase):
         self.assertIsNone(rule.active_window(repeated_hour))
         self.assertIsNone(rule.next_transition(repeated_hour))
 
+    def test_sunset_uses_each_local_date_and_the_last_night_ends_after_midnight(self):
+        rule = schedule(
+            date_type="once",
+            start_date="2027-11-06",
+            end_date="2027-11-07",
+            start_event="sunset",
+            on_time=None,
+            off_time="01:30",
+        )
+        sunsets = {
+            date(2027, 11, 6): local("2027-11-06T17:44"),
+            date(2027, 11, 7): local("2027-11-07T16:43"),
+        }
+
+        def sun_times(event, day):
+            self.assertEqual(event, "sunset")
+            return sunsets.get(day)
+
+        self.assertEqual(
+            rule.next_transition(local("2027-11-06T17:43"), sun_times), sunsets[date(2027, 11, 6)]
+        )
+        end = rule.next_transition(local("2027-11-06T20:00"), sun_times)
+        self.assertEqual(end.astimezone(timezone.utc), datetime(2027, 11, 7, 5, 30, tzinfo=timezone.utc))
+        self.assertEqual(
+            rule.next_transition(local("2027-11-07T15:00"), sun_times), sunsets[date(2027, 11, 7)]
+        )
+        self.assertEqual(
+            rule.active_window(local("2027-11-08T01:00"), sun_times).end,
+            local("2027-11-08T01:30"),
+        )
+
+    def test_unavailable_solar_boundary_skips_the_window(self):
+        rule = schedule(
+            date_type="once",
+            start_date="2027-12-23",
+            end_date="2027-12-25",
+            start_event="sunset",
+            end_event="sunrise",
+            on_time=None,
+            off_time=None,
+        )
+
+        def sun_times(event, day):
+            if event == "sunrise" and day == date(2027, 12, 24):
+                return None
+            clock = time(17) if event == "sunset" else time(7)
+            return datetime.combine(day, clock, ZONE)
+
+        self.assertIsNone(rule.active_window(local("2027-12-23T20:00"), sun_times))
+        self.assertEqual(
+            rule.next_transition(local("2027-12-24T16:00"), sun_times),
+            local("2027-12-25T17:00"),
+        )
+        self.assertEqual(
+            rule.next_transition(local("2027-12-25T19:00"), sun_times),
+            local("2027-12-26T07:00"),
+        )
+
+    def test_automation_window_uses_the_trigger_date_and_resolves_the_shutoff(self):
+        rule = schedule(
+            date_type="once",
+            start_date="2026-12-24",
+            end_date="2026-12-25",
+            start_event="automation",
+            on_time=None,
+            off_time="01:30",
+        )
+
+        def sun_times(event, day):
+            raise AssertionError("Fixed shutoff should need no solar event")
+
+        start = local("2026-12-25T20:00")
+        self.assertIsNone(rule.next_transition(start))
+        self.assertIsNone(rule.active_window(start))
+        window = rule.automation_window(start, sun_times)
+        self.assertEqual(window.start, start)
+        self.assertEqual(window.end, local("2026-12-26T01:30"))
+        self.assertEqual(window.span_days, 2)
+        self.assertIsNone(rule.automation_window(local("2026-12-26T20:00"), sun_times))
+
     def test_next_transition_reports_daily_boundaries_in_overlapping_occurrences(self):
         rule = schedule(start_offset=-366, end_offset=366)
         self.assertEqual(
@@ -186,6 +266,9 @@ class ScheduleTests(unittest.TestCase):
         cases = (
             ({"off_time": "17:30:00"}, "off_time", "equal_times"),
             ({"on_time": "17:30+01:00"}, "on_time", "invalid_time"),
+            ({"start_event": "dusk"}, "start_event", "invalid_event"),
+            ({"end_event": "automation"}, "end_event", "invalid_event"),
+            ({"start_event": "sunset", "end_event": "sunset"}, "end_event", "equal_events"),
             (
                 {"date_type": "annual", "start_date": "02-30"},
                 "start_date",

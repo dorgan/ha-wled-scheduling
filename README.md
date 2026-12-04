@@ -34,7 +34,7 @@ Restart Home Assistant after updating. Your existing schedule entries stay in Ho
 
 1. Choose your WLED controller's main light. If your presets change the number of segments, enable **Add 'Main' control even with single LED segment** in the WLED integration's options to keep a single power entity for every preset.
 2. Enter a schedule name and choose a preset from that controller.
-3. Choose **Holiday (every year)**, **Custom dates (every year)**, or **Custom dates (one time)**. Set the on and off times, then save.
+3. Choose **Holiday (every year)**, **Custom dates (every year)**, or **Custom dates (one time)**. Choose when the lights turn on and off, then save.
 
 Add another schedule for each controller or preset you want to use. To edit or pause a schedule, open its menu on the **WLED Schedule** integration page and choose **Reconfigure** or **Disable**.
 
@@ -47,7 +47,23 @@ Add another schedule for each controller or preset you want to use. To edit or p
 | Annual custom dates | Enter `12-28` through `01-03` for a window that repeats across New Year's each year. |
 | One-time custom dates | Pick a date for a party, or pick a start and end date for a weekend. |
 
-Date ranges include both dates and run the selected hours each day. Leave the end date blank for a single custom date. For a holiday range, the end uses the next adjusted occurrence of the selected end holiday on or after the adjusted start. Leave the end holiday blank to use the last day of the start holiday. If the off time is earlier than the on time, the lights stay on past midnight. For example, a New Year's Eve schedule set for 5:00 p.m. to 1:00 a.m. ends on January 1. Schedules use Home Assistant's timezone.
+Date ranges include both dates. Leave the end date blank for a single custom date. For a holiday range, the end uses the next adjusted occurrence of the selected end holiday on or after the adjusted start. Leave the end holiday blank to use the last day of the start holiday.
+
+### Start at sunset
+
+Edit a schedule and set **Turn on** to **Sunset**. For lights that turn off at 11 p.m., set **Turn off** to **Fixed time** and enter 11 p.m. on the next screen. **Sunrise** and **Sunset** use Home Assistant's location and time zone, so the times change throughout the season. The schedule skips an occurrence if it needs a solar event that does not occur.
+
+When the shutoff falls earlier in the day than the start, the lights stay on past midnight. A New Year's Eve schedule that runs from **Sunset** until 1 a.m. ends on January 1.
+
+### Start from an automation
+
+1. Edit a schedule and set **Turn on** to **Home Assistant automation**. Choose a fixed time, sunrise, or sunset for **Turn off**.
+2. Create a Home Assistant automation with a trigger, such as motion, arrival, or a button press. [Home Assistant automation triggers](https://www.home-assistant.io/docs/automation/trigger/)
+3. Add the WLED Schedule **Activate schedule** action and select the schedule. You can also call `wled_schedule.activate` from a script.
+
+The action starts the schedule only on its configured dates. The lights run until the next occurrence of the selected shutoff. A trigger at 8 p.m. with a 1 a.m. shutoff runs until 1 a.m. the next morning. Use **Deactivate schedule** to end the current run early. An automation-triggered run follows the same preset priority as other schedules.
+
+### Overlapping schedules
 
 When schedules overlap on the same controller, the schedule covering fewer calendar dates takes precedence. A Hanukkah schedule can override a Christmas season during its active hours. When date spans are equal, the later daily start wins, followed by the more recently created schedule. When the winning window ends, the other active preset resumes. The light turns off after the last active window ends.
 
@@ -69,7 +85,7 @@ entities:
   - calendar.wled_schedule
 ```
 
-Each event shows the controller, preset, and scheduled start and end times. When a holiday overrides another schedule, the calendar shows the time each preset is scheduled to run. Edit schedules through the **WLED Schedule** integration in **Settings → Devices & services**.
+Each event shows the controller, preset, and scheduled start and end times. When a holiday overrides another schedule, the calendar shows the time each preset is scheduled to run. For an automation-triggered schedule, the calendar can show the most recent run after the trigger fires. Edit schedules through the **WLED Schedule** integration in **Settings → Devices & services**.
 
 ## Run the tests
 

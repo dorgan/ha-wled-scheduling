@@ -6,8 +6,10 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import cache, partial
 import logging
+from typing import TypedDict
 from zoneinfo import ZoneInfo
 
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
@@ -26,15 +28,16 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, SIGNAL_SCHEDULES_CHANGED
-from .schedule import Schedule
+from .const import DOMAIN, EVENT_AUTOMATION, SIGNAL_SCHEDULES_CHANGED
+from .schedule import DAY, Schedule, SunEvent, SunTimes, Window
 from .wled import controller_light
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,16 +84,55 @@ class PlannedPreset:
     schedule_name: str
 
 
+class _SavedWindow(TypedDict):
+    start: str
+    end: str
+    span_days: int
+
+
+def _local_sun_times(hass: HomeAssistant, zone: ZoneInfo) -> SunTimes:
+    event_on = cache(partial(get_astral_event_date, hass))
+
+    def resolve(event: SunEvent, day: date) -> datetime | None:
+        # Around the date line, Astral's calculation date can differ from the
+        # Home Assistant local date on which the event occurs.
+        for offset in (0, -1, 1):
+            try:
+                candidate = event_on(event, day + offset * DAY)
+            except (OverflowError, ValueError):
+                continue
+            if candidate is not None:
+                local = candidate.astimezone(zone)
+                if local.date() == day:
+                    return local
+        return None
+
+    return resolve
+
+
 def _plan_at(
-    schedules: Mapping[str, ScheduledLight], now: datetime
+    schedules: Mapping[str, ScheduledLight],
+    automation_windows: Mapping[str, Window],
+    now: datetime,
+    sun_times: SunTimes,
 ) -> tuple[dict[str, ActivePreset], datetime | None]:
     desired: dict[str, ActivePreset] = {}
     transitions: list[datetime] = []
+    instant = now.astimezone(UTC)
     for entry_id, target in schedules.items():
-        if (transition := target.schedule.next_transition(now)) is not None:
-            transitions.append(transition)
-        if (window := target.schedule.active_window(now)) is None:
-            continue
+        if target.schedule.start == EVENT_AUTOMATION:
+            window = automation_windows.get(entry_id)
+            if window is None or instant >= window.end:
+                continue
+            if instant < window.start:
+                transitions.append(window.start)
+                continue
+            transitions.append(window.end)
+        else:
+            if (transition := target.schedule.next_transition(now, sun_times)) is not None:
+                transitions.append(transition)
+            if (window := target.schedule.active_window(now, sun_times)) is None:
+                continue
         active = ActivePreset(
             window.start.timestamp(),
             target.created_at,
@@ -108,7 +150,9 @@ def _plan_at(
 def _controller_windows(
     controller: str,
     schedules: Mapping[str, ScheduledLight],
+    automation_windows: Mapping[str, Window],
     zone: ZoneInfo,
+    sun_times: SunTimes,
     start: datetime,
     end: datetime,
 ) -> Iterator[PlannedPreset]:
@@ -118,7 +162,9 @@ def _controller_windows(
     interval_start = cursor
     current = None
     while True:
-        desired, next_transition = _plan_at(schedules, cursor.astimezone(zone))
+        desired, next_transition = _plan_at(
+            schedules, automation_windows, cursor.astimezone(zone), sun_times
+        )
         winner = desired.get(controller)
         if winner != current:
             if current is not None and cursor > start:
@@ -151,6 +197,10 @@ class Scheduler:
         self._applied: dict[str, ActivePreset] = {}
         self._failures: dict[str, str] = {}
         self._store: Store[dict[str, str]] = Store(hass, 1, f"{DOMAIN}.active_lights")
+        self._automation_store: Store[dict[str, _SavedWindow]] = Store(
+            hass, 1, f"{DOMAIN}.automation_windows", atomic_writes=True
+        )
+        self._automation_windows: dict[str, Window] = {}
         self._owned: dict[str, str] = {}
         self._timer: Callable[[], None] | None = None
         self._task: asyncio.Task[None] | None = None
@@ -158,8 +208,17 @@ class Scheduler:
         self._refresh_requested = False
 
     async def async_load(self) -> None:
-        """Restore pending shutoffs after a Home Assistant restart."""
+        """Restore pending shutoffs and the last automation window per schedule."""
         self._owned = await self._store.async_load() or {}
+        saved = await self._automation_store.async_load() or {}
+        self._automation_windows = {
+            entry_id: Window(
+                datetime.fromisoformat(values["start"]),
+                datetime.fromisoformat(values["end"]),
+                values["span_days"],
+            )
+            for entry_id, values in saved.items()
+        }
 
     @callback
     def planned_windows(self, start: datetime, end: datetime) -> list[PlannedPreset]:
@@ -168,6 +227,7 @@ class Scheduler:
         if end <= start:
             return []
         zone = ZoneInfo(self.hass.config.time_zone)
+        sun_times = _local_sun_times(self.hass, zone)
         controllers: dict[str, dict[str, ScheduledLight]] = defaultdict(dict)
         for entry_id, target in self._schedules.items():
             controllers[target.preset_select][entry_id] = target
@@ -175,7 +235,15 @@ class Scheduler:
             (
                 window
                 for controller, schedules in controllers.items()
-                for window in _controller_windows(controller, schedules, zone, start, end)
+                for window in _controller_windows(
+                    controller,
+                    schedules,
+                    self._automation_windows,
+                    zone,
+                    sun_times,
+                    start,
+                    end,
+                )
             ),
             key=lambda window: (window.start, window.controller),
         )
@@ -184,7 +252,12 @@ class Scheduler:
     def next_planned_window(self, now: datetime) -> PlannedPreset | None:
         """Return the first active or upcoming calendar interval."""
         zone = ZoneInfo(self.hass.config.time_zone)
-        desired, transition = _plan_at(self._schedules, now.astimezone(zone))
+        desired, transition = _plan_at(
+            self._schedules,
+            self._automation_windows,
+            now.astimezone(zone),
+            _local_sun_times(self.hass, zone),
+        )
         start = now if desired else transition
         if start is None:
             return None
@@ -211,7 +284,11 @@ class Scheduler:
         self, entry_id: str, created_at: float, schedule: Schedule, light: str, preset: str
     ) -> None:
         """Add or edit a schedule."""
-        self._schedules[entry_id] = ScheduledLight(schedule, light, preset, created_at)
+        previous = self._schedules.get(entry_id)
+        target = ScheduledLight(schedule, light, preset, created_at)
+        self._schedules[entry_id] = target
+        if schedule.start != EVENT_AUTOMATION or (previous is not None and previous != target):
+            self._forget_automation_window(entry_id)
         async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
         self.async_request_refresh()
 
@@ -219,8 +296,61 @@ class Scheduler:
     def async_remove(self, entry_id: str) -> None:
         """Stop following a disabled or removed schedule."""
         self._schedules.pop(entry_id, None)
+        self._forget_automation_window(entry_id)
         async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
         self.async_request_refresh()
+
+    async def async_set_automation_state(self, entry_id: str, active: bool) -> None:
+        """Start an eligible automation schedule or end its current window early."""
+        target = self._schedules.get(entry_id)
+        if target is None or target.schedule.start != EVENT_AUTOMATION:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="schedule_requires_automation",
+            )
+
+        zone = ZoneInfo(self.hass.config.time_zone)
+        now = dt_util.now().astimezone(zone)
+        instant = now.astimezone(UTC)
+        current = self._automation_windows.get(entry_id)
+        already_active = current is not None and current.start <= instant < current.end
+        if active != already_active:
+            if active:
+                window = target.schedule.automation_window(now, _local_sun_times(self.hass, zone))
+                if window is None:
+                    return
+                self._automation_windows[entry_id] = Window(
+                    instant, window.end.astimezone(UTC), window.span_days
+                )
+            elif current is not None:
+                self._automation_windows[entry_id] = Window(
+                    current.start, instant, current.span_days
+                )
+
+            self._save_automation_windows()
+            async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
+            self.async_request_refresh()
+        if self._task is not None:
+            await asyncio.shield(self._task)
+
+    @callback
+    def _forget_automation_window(self, entry_id: str) -> None:
+        if self._automation_windows.pop(entry_id, None) is not None:
+            self._save_automation_windows()
+
+    @callback
+    def _save_automation_windows(self) -> None:
+        self._automation_store.async_delay_save(
+            lambda: {
+                entry_id: _SavedWindow(
+                    start=window.start.isoformat(),
+                    end=window.end.isoformat(),
+                    span_days=window.span_days,
+                )
+                for entry_id, window in self._automation_windows.items()
+            },
+            0,
+        )
 
     @callback
     def async_request_refresh(self, _event: object = None) -> None:
@@ -252,7 +382,13 @@ class Scheduler:
             self._timer()
             self._timer = None
 
-        desired, next_transition = _plan_at(self._schedules, dt_util.now())
+        zone = ZoneInfo(self.hass.config.time_zone)
+        desired, next_transition = _plan_at(
+            self._schedules,
+            self._automation_windows,
+            dt_util.now().astimezone(zone),
+            _local_sun_times(self.hass, zone),
+        )
         next_check = [next_transition] if next_transition is not None else []
 
         controllers = self._owned.keys() | desired.keys()

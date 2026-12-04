@@ -6,12 +6,24 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from functools import partial
+from typing import Literal
 
 from pyluach.dates import GregorianDate, HebrewDate
+
+from .const import (
+    CONF_END_EVENT,
+    CONF_START_EVENT,
+    EVENT_AUTOMATION,
+    EVENT_SUNRISE,
+    EVENT_SUNSET,
+    EVENT_TIME,
+)
 
 DAY = timedelta(days=1)
 MAX_HOLIDAY_OFFSET = 366
 DateRange = tuple[date, date]
+SunEvent = Literal["sunrise", "sunset"]
+SunTimes = Callable[[SunEvent, date], datetime | None]
 
 
 def _weekday_in_month(
@@ -160,33 +172,39 @@ class Schedule:
     preset_entity_id: str
     preset: str
     dates: _OnceDates | _AnnualDates | _HolidayDates
-    on_time: time
-    off_time: time
+    start: time | SunEvent | Literal["automation"]
+    end: time | SunEvent
 
     @classmethod
     def from_data(cls, data: Mapping[str, object]) -> Schedule:
         """Parse and validate values saved by the config flow."""
-        on_time = _read_time(data.get("on_time"), "on_time")
-        off_time = _read_time(data.get("off_time"), "off_time")
-        if on_time == off_time:
-            raise ScheduleValidationError("off_time", "equal_times")
+        start = (
+            EVENT_AUTOMATION
+            if data.get(CONF_START_EVENT) == EVENT_AUTOMATION
+            else _read_boundary(data, CONF_START_EVENT, "on_time")
+        )
+        end = _read_boundary(data, CONF_END_EVENT, "off_time")
+        if start == end:
+            if isinstance(start, time):
+                raise ScheduleValidationError("off_time", "equal_times")
+            raise ScheduleValidationError(CONF_END_EVENT, "equal_events")
         return cls(
             name=_required_text(data, "name"),
             light_entity_id=_required_text(data, "light_entity_id"),
             preset_entity_id=_required_text(data, "preset_entity_id"),
             preset=_required_text(data, "preset", preserve_whitespace=True),
             dates=_read_dates(data),
-            on_time=on_time,
-            off_time=off_time,
+            start=start,
+            end=end,
         )
 
-    def active_window(self, now: datetime) -> Window | None:
+    def active_window(self, now: datetime, sun_times: SunTimes | None = None) -> Window | None:
         """Return the latest active window in the timezone of now."""
         instant = now.astimezone(timezone.utc)
         return max(
             (
                 window
-                for window in self._candidate_windows(now, future=False)
+                for window in self._candidate_windows(now, sun_times, future=False)
                 if window.start.astimezone(timezone.utc) <= instant
                 < window.end.astimezone(timezone.utc)
             ),
@@ -194,13 +212,13 @@ class Schedule:
             default=None,
         )
 
-    def next_transition(self, now: datetime) -> datetime | None:
+    def next_transition(self, now: datetime, sun_times: SunTimes | None = None) -> datetime | None:
         """Return the earliest start or end strictly after now."""
         instant = now.astimezone(timezone.utc)
         return min(
             (
                 endpoint
-                for window in self._candidate_windows(now, future=True)
+                for window in self._candidate_windows(now, sun_times, future=True)
                 for endpoint in (window.start, window.end)
                 if endpoint.astimezone(timezone.utc) > instant
             ),
@@ -208,7 +226,38 @@ class Schedule:
             default=None,
         )
 
-    def _candidate_windows(self, now: datetime, future: bool) -> Iterator[Window]:
+    def automation_window(self, now: datetime, sun_times: SunTimes) -> Window | None:
+        """Resolve an automation start and its end for an eligible date."""
+        day = now.date()
+        span_days = min(
+            (
+                (last - first).days + 1
+                for first, last in self.dates.ranges(day.year, future=False)
+                if first <= day <= last
+            ),
+            default=None,
+        )
+        if span_days is None or now.tzinfo is None:
+            return None
+
+        end = _boundary_on(self.end, day, now.tzinfo, sun_times)
+        if end is None:
+            return None
+        instant = now.astimezone(timezone.utc)
+        if end.astimezone(timezone.utc) <= instant:
+            if day == date.max:
+                return None
+            end = _boundary_on(self.end, day + DAY, now.tzinfo, sun_times)
+        if end is not None and instant < end.astimezone(timezone.utc):
+            return Window(now, end, span_days)
+        return None
+
+    def _candidate_windows(
+        self, now: datetime, sun_times: SunTimes | None, future: bool
+    ) -> Iterator[Window]:
+        if self.start == EVENT_AUTOMATION:
+            return
+
         zone = now.tzinfo
         if zone is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
@@ -216,7 +265,6 @@ class Schedule:
         today = now.date()
         yesterday = today - DAY if today > date.min else today
         instant = now.astimezone(timezone.utc)
-        overnight = self.off_time < self.on_time
         for first, last in self.dates.ranges(today.year, future):
             span_days = (last - first).days + 1
             day = max(first, yesterday)
@@ -224,22 +272,52 @@ class Schedule:
                 last = min(last, today)
 
             while day <= last:
-                if overnight and day == date.max:
-                    break
-                end_day = day + DAY if overnight else day
-                start = _local_datetime(day, self.on_time, zone)
-                end = _local_datetime(end_day, self.off_time, zone)
-                start_utc = start.astimezone(timezone.utc)
-                end_utc = end.astimezone(timezone.utc)
-
-                # Shifting a time across a spring gap can collapse the window.
-                if start_utc < end_utc and instant < end_utc:
-                    yield Window(start, end, span_days)
-                    if instant < start_utc:
+                window = self._window_on(day, span_days, zone, sun_times)
+                if window is not None and instant < window.end.astimezone(timezone.utc):
+                    yield window
+                    if instant < window.start.astimezone(timezone.utc):
                         break
                 if day == last:
                     break
                 day += DAY
+
+    def _window_on(
+        self, day: date, span_days: int, zone: tzinfo, sun_times: SunTimes | None
+    ) -> Window | None:
+        start = _boundary_on(self.start, day, zone, sun_times)
+        end = _boundary_on(self.end, day, zone, sun_times)
+        if start is None or end is None:
+            return None
+
+        start_utc = start.astimezone(timezone.utc)
+        end_utc = end.astimezone(timezone.utc)
+        # Fixed clock times keep their configured order on a clock-change day.
+        overnight = (
+            self.end < self.start
+            if isinstance(self.start, time) and isinstance(self.end, time)
+            else end_utc < start_utc
+        )
+        if overnight:
+            if day == date.max:
+                return None
+            end = _boundary_on(self.end, day + DAY, zone, sun_times)
+            if end is None:
+                return None
+            end_utc = end.astimezone(timezone.utc)
+        return Window(start, end, span_days) if start_utc < end_utc else None
+
+
+def _boundary_on(
+    boundary: time | SunEvent | Literal["automation"],
+    day: date,
+    zone: tzinfo,
+    sun_times: SunTimes | None,
+) -> datetime | None:
+    if isinstance(boundary, time):
+        return _local_datetime(day, boundary, zone)
+    if sun_times is None or boundary == EVENT_AUTOMATION:
+        return None
+    return sun_times(boundary, day)
 
 
 def _local_datetime(day: date, clock: time, zone: tzinfo) -> datetime:
@@ -257,6 +335,19 @@ def _required_text(
         if value:
             return value
     raise ScheduleValidationError(field, "required")
+
+
+def _read_boundary(
+    data: Mapping[str, object], event_field: str, time_field: str
+) -> time | SunEvent:
+    event = data.get(event_field, EVENT_TIME)
+    if event == EVENT_TIME:
+        return _read_time(data.get(time_field), time_field)
+    if event == EVENT_SUNRISE:
+        return EVENT_SUNRISE
+    if event == EVENT_SUNSET:
+        return EVENT_SUNSET
+    raise ScheduleValidationError(event_field, "invalid_event")
 
 
 def _read_time(value: object, field: str) -> time:
