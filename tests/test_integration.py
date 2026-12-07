@@ -3,10 +3,11 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 try:
@@ -194,7 +195,8 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         # Register the real calendar views without binding a network listener.
         self.http_views = {}
         hass.http = SimpleNamespace(
-            register_view=lambda view: self.http_views.__setitem__(view.name, view)
+            register_view=lambda view: self.http_views.__setitem__(view.name, view),
+            async_register_static_paths=AsyncMock(),
         )
         hass.config.components.add("http")
         loader.async_setup(hass)
@@ -685,6 +687,19 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertEqual(await self.calendar_events(start, end), [])
         self.assertEqual(self.controller.writes, [])
+
+    async def test_lovelace_calendar_resource_is_served_once_for_all_schedules(self):
+        self.use_test_clock("2030-12-24T17:00:00")
+        await self.start_home_assistant()
+        timing = {"preset": "Candy Cane", "on_time": "18:00:00", "off_time": "23:00:00"}
+        await self.configure(timing | {"holiday": "christmas"}, name="Christmas")
+        await self.configure(timing | {"holiday": "christmas_eve"}, name="Christmas Eve")
+
+        register = self.hass.http.async_register_static_paths
+        register.assert_awaited_once()
+        (resource,) = register.await_args.args[0]
+        self.assertEqual(resource.url_path, "/wled_schedule/frontend/wled-schedule-calendar.js")
+        self.assertTrue(Path(resource.path).is_file())
 
     async def test_calendar_subscription_pushes_schedule_edits(self):
         self.use_test_clock("2030-12-25T17:00:00")

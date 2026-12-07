@@ -90,6 +90,21 @@ entities:
 
 Each event shows the controller, preset, and scheduled start and end times. A schedule with multiple controllers can show a separate event for each controller. When holiday or custom-date schedules overlap, the calendar shows when each preset is scheduled to run. The calendar omits default schedules. For an automation-triggered dated schedule, the calendar can show the most recent run after the trigger fires. Edit schedules through the **WLED Schedule** integration in **Settings → Devices & services**.
 
+### Preview event details on hover
+
+Use the **WLED Schedule Calendar** card to see the controller, preset, schedule name, and start and end times when you hover or focus an event. Click or tap an event to open the regular Home Assistant details dialog.
+
+1. Open **Settings → Dashboards → ⋮ → Resources**. Add `/wled_schedule/frontend/wled-schedule-calendar.js` as a **JavaScript module**, then reload your browser. [Home Assistant dashboard resources](https://contributors.home-assistant.io/frontend/custom-ui/resources/#register-it)
+2. Add the **WLED Schedule Calendar** card to your dashboard. To update an existing Calendar card, open its YAML editor and change its type to `custom:wled-schedule-calendar`.
+
+```yaml
+type: custom:wled-schedule-calendar
+title: WLED light schedule
+initial_view: listWeek
+entities:
+  - calendar.wled_schedule
+```
+
 ## Run the tests
 
 Use Python 3.13 from this directory. The integration tests run Home Assistant Core and simulate WLED's HTTP responses.
@@ -102,10 +117,10 @@ LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python -m unittest discover -s tests
 
 ## Publish a release
 
-1. Set `version` in `custom_components/wled_schedule/manifest.json` to the new stable version, such as `0.2.0`, and push the release commit to `main`.
-2. In GitHub, open **Actions → Release → Run workflow**, keep `main` selected, and start the run.
-3. Open the release link in the run summary. HACS and Marketplace pick up the published GitHub Release and install the integration from its tagged source. [Marketplace release format](https://contributors.home-assistant.io/marketplace/guides/releases/#publish-github-releases), [HACS version detection](https://www.hacs.xyz/docs/publish/start/#versions)
+1. Push the feature changes to `main`.
+2. In GitHub, open **Actions → Release → Run workflow**. Keep `main` selected and choose a patch, minor, or major increment. The default is patch.
+3. Open the release link in the run summary. The release notes list every commit since the previous stable release with links to the commits and the full comparison. HACS and Marketplace install the integration from the stable release tag. [Marketplace release format](https://contributors.home-assistant.io/marketplace/guides/releases/#publish-github-releases), [HACS version detection](https://www.hacs.xyz/docs/publish/start/#versions)
 
-The workflow tests the selected commit before tagging it with the exact manifest version. You can rerun it for that commit to finish or verify publication. Each new release commit needs its own version.
+The workflow starts from the higher of the manifest version and the latest stable release version. It increments the manifest, tests the exact release commit, and pushes the commit and version tag before publishing the GitHub Release. If publication fails after the push, rerun the same workflow run to finish that release. Pull `main` after publishing to pick up the version commit.
 
 # ha-wled-scheduling

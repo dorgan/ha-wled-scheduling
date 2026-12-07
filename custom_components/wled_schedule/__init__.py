@@ -1,9 +1,11 @@
 """Schedule holiday, custom, and everyday lighting on WLED controllers."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import voluptuous as vol
 
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -12,6 +14,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.start import async_at_started
+from homeassistant.setup import async_when_setup
 
 from .const import DOMAIN
 from .schedule import LightTarget, Schedule, ScheduleValidationError
@@ -21,6 +24,7 @@ from .wled import entity_registry_id
 _SERVICE_ACTIVATE = "activate"
 _SERVICE_DEACTIVATE = "deactivate"
 _SERVICE_SCHEMA = vol.Schema({vol.Required("entry_id"): cv.string})
+_CALENDAR_CARD_FILENAME = "wled-schedule-calendar.js"
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -55,12 +59,28 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             DOMAIN, service, async_control_schedule, schema=_SERVICE_SCHEMA
         )
 
+    async_when_setup(hass, "http", _async_register_calendar_card)
+
     # The calendar belongs to the integration, not to any individual schedule.
     hass.async_create_task(
         async_load_platform(hass, Platform.CALENDAR, DOMAIN, {}, config),
         "Load WLED Schedule calendar",
     )
     return True
+
+
+async def _async_register_calendar_card(hass: HomeAssistant, _component: str) -> None:
+    """Serve the bundled Lovelace resource when the HTTP component is available."""
+    card_path = Path(__file__).parent / "frontend" / _CALENDAR_CARD_FILENAME
+    await hass.http.async_register_static_paths(
+        [
+            StaticPathConfig(
+                f"/{DOMAIN}/frontend/{_CALENDAR_CARD_FILENAME}",
+                str(card_path),
+                cache_headers=False,
+            )
+        ]
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

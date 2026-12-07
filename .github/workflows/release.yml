@@ -2,6 +2,15 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version increment
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: read
@@ -14,7 +23,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.metadata.outputs.version }}
+      plan: ${{ steps.release.outputs.plan }}
     steps:
       - name: Require the default branch
         if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
@@ -25,29 +34,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Read release metadata
-        id: metadata
-        shell: bash
-        run: |
-          manifest=custom_components/wled_schedule/manifest.json
-          version=$(jq -er '.version | strings' "$manifest")
-          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error file=$manifest::Set the version to a stable X.Y.Z value."
-            exit 1
-          fi
-          jq -e '.domain == "wled_schedule" and
-            ((.requirements // []) | type == "array" and all(.[]; type == "string"))' \
-            "$manifest" > /dev/null
-          jq -e '(.name | type == "string" and length > 0) and
-            ((.content_in_root // false) == false) and ((.zip_release // false) == false)' \
-            hacs.json > /dev/null
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+
+      - name: Prepare the release commit
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BUMP: ${{ inputs.bump }}
+        run: python .github/scripts/release.py prepare
 
       - name: Install test dependencies
         shell: bash
@@ -69,41 +68,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
 
-      - name: Tag the tested commit and publish a GitHub Release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Push the tested commit and publish a GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-        shell: bash
-        run: |
-          tag_ref="refs/tags/$RELEASE_VERSION"
-          remote_tag=$(git ls-remote --tags origin "$tag_ref" "$tag_ref^{}")
-          tag_commit=$(awk -v ref="$tag_ref" '
-            $2 == ref { tag = $1 }
-            $2 == ref "^{}" { commit = $1 }
-            END { print (commit ? commit : tag) }
-          ' <<< "$remote_tag")
-          if [[ -n "$tag_commit" && "$tag_commit" != "$GITHUB_SHA" ]]; then
-            echo "::error::Tag $RELEASE_VERSION points to $tag_commit. Bump the manifest version for a different commit."
-            exit 1
-          fi
-
-          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -cs --arg tag "$RELEASE_VERSION" '[.[][] | select(.tag_name == $tag)] | first // empty')
-          if [[ -n "$release" ]]; then
-            if [[ -z "$tag_commit" ]] || ! jq -e '.draft == false and .prerelease == false' \
-              <<< "$release" > /dev/null; then
-              echo "::error::An existing release for $RELEASE_VERSION needs review before publishing."
-              exit 1
-            fi
-            release_url=$(jq -er '.html_url' <<< "$release")
-          else
-            if [[ -z "$tag_commit" ]]; then
-              git push origin "$GITHUB_SHA:$tag_ref"
-            fi
-            release_url=$(gh release create "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
-              --verify-tag --title "WLED Schedule $RELEASE_VERSION" --generate-notes)
-          fi
-
-          printf 'Release [%s](%s) points to `%s`.\n' \
-            "$RELEASE_VERSION" "$release_url" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          RELEASE_PLAN: ${{ needs.verify.outputs.plan }}
+        run: python .github/scripts/release.py publish
