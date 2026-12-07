@@ -92,7 +92,7 @@ Each event shows the controller, preset, and scheduled start and end times. A sc
 
 ### Preview event details on hover
 
-Use the **WLED Schedule Calendar** card to see the controller, preset, schedule name, and start and end times when you hover or focus an event. In **Month** view, hover anywhere in the date square outside its event markers to see every schedule active that day. This includes overnight schedules that continue into the morning. Click or tap an event to open the regular Home Assistant details dialog.
+Use the **WLED Schedule Calendar** card to see the controller, preset, schedule name, and start and end times. Hold the pointer over an event for two seconds to see its details, or focus it with the keyboard to see them immediately. In **Month** view, hold the pointer over the date square outside its event markers for two seconds to see every schedule active that day. This includes overnight schedules that continue into the morning. Click or tap an event to open the regular Home Assistant details dialog.
 
 1. Open **Settings → Dashboards → ⋮ → Resources**. Add `/wled_schedule/frontend/wled-schedule-calendar.js` as a **JavaScript module**, then reload your browser. [Home Assistant dashboard resources](https://contributors.home-assistant.io/frontend/custom-ui/resources/#register-it)
 2. Add the **WLED Schedule Calendar** card to your dashboard. To update an existing Calendar card, open its YAML editor and change its type to `custom:wled-schedule-calendar`.

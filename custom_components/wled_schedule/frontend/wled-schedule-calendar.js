@@ -2,6 +2,8 @@ const cardType = "wled-schedule-calendar";
 const defaultEntity = "calendar.wled_schedule";
 const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
 const dayCell = ':is([role="gridcell"], [role="cell"])[data-date]';
+const calendarEvent = ".fc-event, .ha-fc-event";
+const hoverDelay = 2000;
 const gap = 8;
 
 class WLEDScheduleCalendarCard extends HTMLElement {
@@ -14,6 +16,7 @@ class WLEDScheduleCalendarCard extends HTMLElement {
   #anchor;
   #describedElement;
   #closeTimer;
+  #pendingHover;
   #observer = new MutationObserver(() => this.#attachCalendar());
 
   constructor() {
@@ -174,11 +177,11 @@ class WLEDScheduleCalendarCard extends HTMLElement {
     const hoverOptions = {
       eventInteractive: true,
       eventMouseEnter: ({ el, event }) => {
-        if (matchMedia("(any-hover: hover)").matches) this.#show(el, event);
+        if (matchMedia("(any-hover: hover)").matches) {
+          this.#queueHover(el, () => this.#show(el, event));
+        }
       },
-      eventMouseLeave: ({ el }) => {
-        if (el === this.#anchor) this.#queueClose();
-      },
+      eventMouseLeave: ({ el }) => this.#leaveHover(el),
       eventDidMount: ({ el, event }) => {
         el.addEventListener("focusin", ({ target }) => {
           if (target.matches(":focus-visible")) this.#show(el, event, target);
@@ -189,7 +192,8 @@ class WLEDScheduleCalendarCard extends HTMLElement {
         el.addEventListener("click", () => this.#hide());
       },
       eventWillUnmount: ({ el }) => {
-        if (el === this.#anchor) this.#hide();
+        if (el === this.#pendingHover?.anchor) this.#cancelHover();
+        if (el === this.#anchor) this.#hideDetails();
       },
     };
     if ("options" in calendar) {
@@ -216,27 +220,23 @@ class WLEDScheduleCalendarCard extends HTMLElement {
       if (event.pointerType === "touch" || !matchMedia("(any-hover: hover)").matches
           || calendar.calendar?.view.type !== "dayGridMonth") return;
       const cell = event.target.closest(dayCell);
-      if (!cell || event.target.closest(".fc-event, .ha-fc-event")) return;
-      if (cell === this.#anchor) {
-        this.#cancelClose();
-        return;
-      }
-
-      const day = cell.dataset.date;
-      // Use the event source, which also contains events behind a More link
-      // and overnight events that FullCalendar may omit from the second cell.
-      const events = this.#eventsOnDay(day, calendar.events ?? []);
-      if (events.length) {
-        const details = events.map((item) => this.#eventDetails(item));
-        this.#showDetails(cell, this.#formatDate(day, true), details);
-      } else {
-        this.#hide();
-      }
+      if (!cell || event.target.closest(calendarEvent)) return;
+      this.#queueHover(cell, () => {
+        const day = cell.dataset.date;
+        // Use the event source to include hidden and overnight events.
+        const events = this.#eventsOnDay(day, calendar.events ?? []);
+        if (events.length) {
+          const details = events.map((item) => this.#eventDetails(item));
+          this.#showDetails(cell, this.#formatDate(day, true), details);
+        } else {
+          this.#hideDetails();
+        }
+      });
     });
     root?.addEventListener("pointerout", (event) => {
       const cell = event.target.closest(dayCell);
-      if (cell && cell === this.#anchor && !cell.contains(event.relatedTarget)) {
-        this.#queueClose();
+      if (cell && (!cell.contains(event.relatedTarget) || event.relatedTarget?.closest?.(calendarEvent))) {
+        this.#leaveHover(cell);
       }
     });
   }
@@ -315,6 +315,7 @@ class WLEDScheduleCalendarCard extends HTMLElement {
   }
 
   #showDetails(anchor, heading, entries, describedElement = anchor) {
+    this.#cancelHover();
     this.#cancelClose();
     const sections = entries.map(({ title, rows }) => {
       const section = document.createElement("section");
@@ -380,6 +381,32 @@ class WLEDScheduleCalendarCard extends HTMLElement {
     if (event.key === "Escape") this.#hide();
   };
 
+  #queueHover(anchor, show) {
+    if (anchor === this.#pendingHover?.anchor) return;
+    this.#cancelHover();
+    if (anchor === this.#anchor) {
+      this.#cancelClose();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      this.#pendingHover = undefined;
+      if (anchor.isConnected && anchor.matches(":hover")) show();
+    }, hoverDelay);
+    this.#pendingHover = { anchor, timer };
+  }
+
+  #leaveHover(anchor) {
+    if (anchor === this.#pendingHover?.anchor) this.#cancelHover();
+    if (anchor === this.#anchor) this.#queueClose();
+  }
+
+  #cancelHover() {
+    if (this.#pendingHover) {
+      window.clearTimeout(this.#pendingHover.timer);
+      this.#pendingHover = undefined;
+    }
+  }
+
   #cancelClose = () => {
     window.clearTimeout(this.#closeTimer);
   };
@@ -389,11 +416,16 @@ class WLEDScheduleCalendarCard extends HTMLElement {
     this.#closeTimer = window.setTimeout(() => {
       const focused = this.#anchor?.matches(":focus-visible")
         || this.#anchor?.querySelector(":focus-visible");
-      if (!focused) this.#hide();
+      if (!focused) this.#hideDetails();
     }, 160);
   }
 
   #hide() {
+    this.#cancelHover();
+    this.#hideDetails();
+  }
+
+  #hideDetails() {
     this.#cancelClose();
     const tooltip = this.#tooltip;
     if (tooltip.hidePopover && tooltip.matches(":popover-open")) tooltip.hidePopover();
