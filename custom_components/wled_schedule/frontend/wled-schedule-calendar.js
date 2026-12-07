@@ -1,5 +1,7 @@
 const cardType = "wled-schedule-calendar";
 const defaultEntity = "calendar.wled_schedule";
+const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
+const dayCell = ':is([role="gridcell"], [role="cell"])[data-date]';
 const gap = 8;
 
 class WLEDScheduleCalendarCard extends HTMLElement {
@@ -42,6 +44,11 @@ class WLEDScheduleCalendarCard extends HTMLElement {
           overflow-wrap: anywhere;
         }
         strong { display: block; margin-bottom: 6px; }
+        .entries section + section {
+          margin-top: 8px;
+          padding-top: 8px;
+          border-top: 1px solid var(--divider-color, #ddd);
+        }
         dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; }
         dt { color: var(--secondary-text-color, #555); }
         dd { margin: 0; }
@@ -49,7 +56,7 @@ class WLEDScheduleCalendarCard extends HTMLElement {
       <div id="card"></div>
       <div class="details" popover="manual" role="tooltip" hidden>
         <strong></strong>
-        <dl></dl>
+        <div class="entries"></div>
       </div>
     `;
     this.#tooltip.addEventListener("pointerenter", this.#cancelClose);
@@ -162,6 +169,8 @@ class WLEDScheduleCalendarCard extends HTMLElement {
     if (!calendar || calendar === this.#calendar) return;
     this.#hide();
     this.#calendar = calendar;
+    calendar.addEventListener("view-changed", () => this.#hide());
+    calendar.updateComplete.then(() => this.#attachDayDetails(calendar));
     const hoverOptions = {
       eventInteractive: true,
       eventMouseEnter: ({ el, event }) => {
@@ -201,15 +210,85 @@ class WLEDScheduleCalendarCard extends HTMLElement {
     }
   }
 
+  #attachDayDetails(calendar) {
+    const root = calendar.shadowRoot;
+    root?.addEventListener("pointerover", (event) => {
+      if (event.pointerType === "touch" || !matchMedia("(any-hover: hover)").matches
+          || calendar.calendar?.view.type !== "dayGridMonth") return;
+      const cell = event.target.closest(dayCell);
+      if (!cell || event.target.closest(".fc-event, .ha-fc-event")) return;
+      if (cell === this.#anchor) {
+        this.#cancelClose();
+        return;
+      }
+
+      const day = cell.dataset.date;
+      // Use the event source, which also contains events behind a More link
+      // and overnight events that FullCalendar may omit from the second cell.
+      const events = this.#eventsOnDay(day, calendar.events ?? []);
+      if (events.length) {
+        const details = events.map((item) => this.#eventDetails(item));
+        this.#showDetails(cell, this.#formatDate(day, true), details);
+      } else {
+        this.#hide();
+      }
+    });
+    root?.addEventListener("pointerout", (event) => {
+      const cell = event.target.closest(dayCell);
+      if (cell && cell === this.#anchor && !cell.contains(event.relatedTarget)) {
+        this.#queueClose();
+      }
+    });
+  }
+
+  #eventsOnDay(day, events) {
+    const formatter = new Intl.DateTimeFormat("en", {
+      timeZone: this.#timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const localBoundary = (value) => {
+      if (!value) return null;
+      if (dateOnly.test(value)) return { day: value, midnight: true };
+      const date = new Date(value);
+      if (!Number.isFinite(date.getTime())) return null;
+      const parts = Object.fromEntries(
+        formatter.formatToParts(date).map(({ type, value }) => [type, value]),
+      );
+      return {
+        day: `${parts.year}-${parts.month}-${parts.day}`,
+        midnight: parts.hour === "00" && parts.minute === "00" && parts.second === "00"
+          && date.getUTCMilliseconds() === 0,
+      };
+    };
+
+    return events.filter(({ start, end }) => {
+      const first = localBoundary(start);
+      if (!first || first.day > day) return false;
+      const last = localBoundary(end);
+      // End times are exclusive. An event ending at midnight belongs only
+      // to the preceding days, including events spanning a clock change.
+      return last ? day < last.day || (day === last.day && !last.midnight) : day === first.day;
+    }).sort((first, second) => new Date(first.start) - new Date(second.start));
+  }
+
+  get #timeZone() {
+    return this.#hass?.locale?.time_zone === "local" ? undefined : this.#hass?.config?.time_zone;
+  }
+
   #formatDate(value, allDay = false) {
     if (!value) return "";
     const date = new Date(value);
     if (!Number.isFinite(date.getTime())) return "";
     const locale = this.#hass?.locale;
-    const timeZone = locale?.time_zone === "local" ? undefined : this.#hass?.config?.time_zone;
     const options = allDay
       ? { dateStyle: "medium", timeZone: "UTC" }
-      : { dateStyle: "medium", timeStyle: "short", timeZone };
+      : { dateStyle: "medium", timeStyle: "short", timeZone: this.#timeZone };
     if (!allDay && ["12", "24"].includes(locale?.time_format)) {
       options.hour12 = locale.time_format === "12";
     }
@@ -217,28 +296,47 @@ class WLEDScheduleCalendarCard extends HTMLElement {
   }
 
   #show(anchor, event, describedElement = anchor) {
-    this.#cancelClose();
-    const data = event.extendedProps?.eventData ?? {};
-    const start = this.#formatDate(data.dtstart ?? event.startStr, event.allDay);
-    const end = this.#formatDate(data.dtend ?? event.endStr, event.allDay);
+    const { title, rows } = this.#eventDetails(event);
+    this.#showDetails(anchor, title, [{ rows }], describedElement);
+  }
+
+  #eventDetails(event) {
+    const data = event.extendedProps?.eventData ?? event.eventData ?? {};
+    const startValue = data.dtstart ?? event.startStr ?? event.start;
+    const endValue = data.dtend ?? event.endStr ?? event.end;
+    const allDay = event.allDay ?? dateOnly.test(startValue);
     const rows = [
       ["Schedule", data.description],
-      ["Starts", start],
-      ["Ends", end],
+      ["Starts", this.#formatDate(startValue, allDay)],
+      ["Ends", this.#formatDate(endValue, allDay)],
       ["Location", data.location],
     ].filter(([, value]) => value);
-    const details = [];
-    for (const [label, value] of rows) {
-      const term = document.createElement("dt");
-      const detail = document.createElement("dd");
-      term.textContent = label;
-      detail.textContent = value;
-      details.push(term, detail);
-    }
+    return { title: event.title, rows };
+  }
 
+  #showDetails(anchor, heading, entries, describedElement = anchor) {
+    this.#cancelClose();
+    const sections = entries.map(({ title, rows }) => {
+      const section = document.createElement("section");
+      if (title) {
+        const name = document.createElement("strong");
+        name.textContent = title;
+        section.append(name);
+      }
+      const details = document.createElement("dl");
+      for (const [label, value] of rows) {
+        const term = document.createElement("dt");
+        const detail = document.createElement("dd");
+        term.textContent = label;
+        detail.textContent = value;
+        details.append(term, detail);
+      }
+      section.append(details);
+      return section;
+    });
     const tooltip = this.#tooltip;
-    tooltip.querySelector("strong").textContent = event.title;
-    tooltip.querySelector("dl").replaceChildren(...details);
+    tooltip.querySelector("strong").textContent = heading;
+    tooltip.querySelector(".entries").replaceChildren(...sections);
     if (this.#describedElement !== describedElement) {
       this.#describedElement?.removeAttribute("aria-description");
     }
@@ -246,7 +344,10 @@ class WLEDScheduleCalendarCard extends HTMLElement {
     this.#describedElement = describedElement;
     describedElement.setAttribute(
       "aria-description",
-      rows.map(([label, value]) => `${label}: ${value}`).join(". "),
+      entries.flatMap(({ title, rows }) => [
+        title,
+        ...rows.map(([label, value]) => `${label}: ${value}`),
+      ].filter(Boolean)).join(". "),
     );
     tooltip.hidden = false;
     if (tooltip.showPopover && !tooltip.matches(":popover-open")) tooltip.showPopover();
