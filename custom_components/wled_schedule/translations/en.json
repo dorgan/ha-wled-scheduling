@@ -6,26 +6,28 @@
         "title": "Add a WLED schedule",
         "data": {
           "name": "Schedule name",
-          "light_entity_id": "WLED light",
+          "light_entity_ids": "WLED lights",
           "date_type": "Repeat",
           "start_event": "Turn on",
           "end_event": "Turn off"
         },
         "data_description": {
-          "start_event": "For Home Assistant automation, use the Activate schedule action on a scheduled date."
+          "start_event": "For Home Assistant automation, use the Activate schedule action on a scheduled date.",
+          "date_type": "Choose Default (every day) to use this schedule when a light has no active holiday or custom-date schedule."
         }
       },
       "reconfigure": {
         "title": "Edit WLED schedule",
         "data": {
           "name": "Schedule name",
-          "light_entity_id": "WLED light",
+          "light_entity_ids": "WLED lights",
           "date_type": "Repeat",
           "start_event": "Turn on",
           "end_event": "Turn off"
         },
         "data_description": {
-          "start_event": "For Home Assistant automation, use the Activate schedule action on a scheduled date."
+          "start_event": "For Home Assistant automation, use the Activate schedule action on a scheduled date.",
+          "date_type": "Choose Default (every day) to use this schedule when a light has no active holiday or custom-date schedule."
         }
       },
       "holiday": {
@@ -77,6 +79,25 @@
           "off_time": "An earlier time turns the lights off the next day.",
           "end_date": "Leave blank for a single date."
         }
+      },
+      "default": {
+        "title": "Set the default schedule",
+        "description": "Each selected light uses this schedule during its daily window when that light has no active holiday or custom-date schedule.",
+        "data": {
+          "preset": "WLED preset",
+          "on_time": "Turn on at",
+          "off_time": "Turn off at"
+        },
+        "data_description": {
+          "off_time": "An earlier time turns the lights off the next day."
+        }
+      },
+      "preset": {
+        "title": "Choose a WLED preset",
+        "description": "Choose the preset to use on {controller}.",
+        "data": {
+          "preset": "WLED preset"
+        }
       }
     },
     "error": {
@@ -87,11 +108,12 @@
       "invalid_date_type": "Choose how often the schedule repeats.",
       "invalid_event": "Choose an event from the list.",
       "invalid_holiday": "Choose a holiday from the list.",
-      "invalid_light": "Choose an available WLED light.",
+      "invalid_light": "Choose one or more available WLED lights.",
       "invalid_offset": "Enter a whole number between -366 and 366.",
-      "invalid_preset": "Choose a preset currently available on this WLED controller.",
+      "invalid_preset": "Choose one of the presets listed for this WLED controller.",
       "invalid_time": "Enter a valid time.",
-      "no_presets": "No presets are available for this light. Check that the controller is online, enable its Preset entity in Home Assistant, and save a preset in WLED.",
+      "missing_targets": "Home Assistant could not find one or more previously selected WLED lights. Check the selected lights before saving.",
+      "no_presets": "Each selected light needs an available preset. Check that its controller is online, enable its Preset entity in Home Assistant, and save a preset in WLED.",
       "required": "Enter a value.",
       "reversed_dates": "Choose a last date on or after the first date.",
       "reversed_offsets": "Choose a last day on or after the first day."

@@ -2,7 +2,7 @@
 
 ![WLED Schedule icon](custom_components/wled_schedule/brand/icon.png)
 
-Turn on a WLED controller on holidays or custom dates, apply a preset saved on the controller, and turn the lights off at the end of the scheduled window. Set up and edit schedules in Home Assistant.
+Turn on one or more WLED controllers on holidays, on custom dates, or on a daily default schedule. Apply a preset saved on each controller and turn the lights off at the end of the scheduled window. Set up and edit schedules in Home Assistant.
 
 ## Install
 
@@ -32,11 +32,11 @@ Restart Home Assistant after updating. Your existing schedule entries stay in Ho
 
 ## Add a schedule
 
-1. Choose your WLED controller's main light. If your presets change the number of segments, enable **Add 'Main' control even with single LED segment** in the WLED integration's options to keep a single power entity for every preset.
-2. Enter a schedule name and choose a preset from that controller.
-3. Choose **Holiday (every year)**, **Custom dates (every year)**, or **Custom dates (one time)**. Choose when the lights turn on and off, then save.
+1. Enter a schedule name and select one or more WLED lights. If your presets change the number of segments, enable **Add 'Main' control even with single LED segment** in the WLED integration's options to keep a single power entity for every preset.
+2. Set **Repeat** to a holiday, custom dates, or **Default (every day)**. Choose when the lights turn on and off.
+3. Choose a preset for each selected controller. All selected controllers share the schedule's dates and times.
 
-Add another schedule for each controller or preset you want to use. To edit or pause a schedule, open its menu on the **WLED Schedule** integration page and choose **Reconfigure** or **Disable**.
+To edit or pause a schedule, open its menu on the **WLED Schedule** integration page and choose **Reconfigure** or **Disable**.
 
 | Schedule | Example |
 | --- | --- |
@@ -46,6 +46,7 @@ Add another schedule for each controller or preset you want to use. To edit or p
 | Hanukkah | Choose **Hanukkah** and leave both offsets at `0` to run all eight nights. The first night follows the Hebrew calendar. [Hanukkah dates](https://www.hebcal.com/holidays/chanukah) |
 | Annual custom dates | Enter `12-28` through `01-03` for a window that repeats across New Year's each year. |
 | One-time custom dates | Pick a date for a party, or pick a start and end date for a weekend. |
+| Default (every day) | Use a warm white preset from sunset to 11 p.m. when the controller has no active holiday or custom-date schedule. |
 
 Date ranges include both dates. Leave the end date blank for a single custom date. For a holiday range, the end uses the next adjusted occurrence of the selected end holiday on or after the adjusted start. Leave the end holiday blank to use the last day of the start holiday.
 
@@ -61,11 +62,13 @@ When the shutoff falls earlier in the day than the start, the lights stay on pas
 2. Create a Home Assistant automation with a trigger, such as motion, arrival, or a button press. [Home Assistant automation triggers](https://www.home-assistant.io/docs/automation/trigger/)
 3. Add the WLED Schedule **Activate schedule** action and select the schedule. You can also call `wled_schedule.activate` from a script.
 
-The action starts the schedule only on its configured dates. The lights run until the next occurrence of the selected shutoff. A trigger at 8 p.m. with a 1 a.m. shutoff runs until 1 a.m. the next morning. Use **Deactivate schedule** to end the current run early. An automation-triggered run follows the same preset priority as other schedules.
+Dated schedules can start only on their configured dates. A default schedule can start on any date. The lights run until the next occurrence of the selected shutoff. A trigger at 8 p.m. with a 1 a.m. shutoff runs until 1 a.m. the next morning. Use **Deactivate schedule** to end the current run early. An automation-triggered run follows the same preset priority as other schedules.
 
 ### Overlapping schedules
 
-When schedules overlap on the same controller, the schedule covering fewer calendar dates takes precedence. A Hanukkah schedule can override a Christmas season during its active hours. When date spans are equal, the later daily start wins, followed by the more recently created schedule. When the winning window ends, the other active preset resumes. The light turns off after the last active window ends.
+A holiday or custom-date schedule takes precedence over a default schedule on the same controller. When it ends, the default preset resumes if its window is still open. Controllers outside the holiday or custom-date schedule can continue using their own active presets.
+
+When two dated schedules overlap on the same controller, the schedule covering fewer calendar dates takes precedence. A Hanukkah schedule can override a Christmas season during its active hours. When date spans are equal, the later daily start wins, followed by the more recently created schedule. The light turns off after the last active window ends.
 
 After a restart, Home Assistant applies any currently scheduled preset and catches up on missed shutoffs for lights the integration had turned on. If a controller is unavailable at a transition, the integration retries while that preset is still scheduled or its shutoff is pending. Manual changes during a window stay in effect until the next scheduled change or a Home Assistant restart.
 
@@ -85,7 +88,7 @@ entities:
   - calendar.wled_schedule
 ```
 
-Each event shows the controller, preset, and scheduled start and end times. When a holiday overrides another schedule, the calendar shows the time each preset is scheduled to run. For an automation-triggered schedule, the calendar can show the most recent run after the trigger fires. Edit schedules through the **WLED Schedule** integration in **Settings → Devices & services**.
+Each event shows the controller, preset, and scheduled start and end times. A schedule with multiple controllers can show a separate event for each controller. When holiday or custom-date schedules overlap, the calendar shows when each preset is scheduled to run. The calendar omits default schedules. For an automation-triggered dated schedule, the calendar can show the most recent run after the trigger fires. Edit schedules through the **WLED Schedule** integration in **Settings → Devices & services**.
 
 ## Run the tests
 

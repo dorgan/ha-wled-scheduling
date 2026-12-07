@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -38,7 +37,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, EVENT_AUTOMATION, SIGNAL_SCHEDULES_CHANGED
 from .schedule import DAY, Schedule, SunEvent, SunTimes, Window
-from .wled import controller_light
+from .wled import controller_light, entity_registry_id
 
 _LOGGER = logging.getLogger(__name__)
 _RETRY_INTERVAL = timedelta(minutes=1)
@@ -46,12 +45,10 @@ _WINDOW_LOOKBACK = timedelta(days=2)
 
 
 @dataclass(frozen=True)
-class ScheduledLight:
-    """A schedule with stable references to the WLED entities it controls."""
+class _ScheduleEntry:
+    """A configured schedule and its creation timestamp."""
 
     schedule: Schedule
-    light: str
-    preset_select: str
     created_at: float
 
 
@@ -65,11 +62,18 @@ class ActivePreset:
     light: str
     preset: str
     span_days: int = field(compare=False)
+    is_default: bool = field(compare=False)
 
     @property
-    def priority(self) -> tuple[int, float, float, str]:
-        """Prefer shorter occurrences, then later starts and newer schedules."""
-        return -self.span_days, self.started_at, self.created_at, self.entry_id
+    def priority(self) -> tuple[bool, int, float, float, str]:
+        """Prefer dated schedules, shorter spans, later starts, and newer entries."""
+        return (
+            not self.is_default,
+            0 if self.is_default else -self.span_days,
+            self.started_at,
+            self.created_at,
+            self.entry_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -111,16 +115,21 @@ def _local_sun_times(hass: HomeAssistant, zone: ZoneInfo) -> SunTimes:
 
 
 def _plan_at(
-    schedules: Mapping[str, ScheduledLight],
+    schedules: Mapping[str, _ScheduleEntry],
     automation_windows: Mapping[str, Window],
     now: datetime,
     sun_times: SunTimes,
+    *,
+    include_defaults: bool = True,
 ) -> tuple[dict[str, ActivePreset], datetime | None]:
     desired: dict[str, ActivePreset] = {}
     transitions: list[datetime] = []
     instant = now.astimezone(UTC)
-    for entry_id, target in schedules.items():
-        if target.schedule.start == EVENT_AUTOMATION:
+    for entry_id, entry in schedules.items():
+        schedule = entry.schedule
+        if schedule.is_default and not include_defaults:
+            continue
+        if schedule.start == EVENT_AUTOMATION:
             window = automation_windows.get(entry_id)
             if window is None or instant >= window.end:
                 continue
@@ -129,27 +138,29 @@ def _plan_at(
                 continue
             transitions.append(window.end)
         else:
-            if (transition := target.schedule.next_transition(now, sun_times)) is not None:
+            if (transition := schedule.next_transition(now, sun_times)) is not None:
                 transitions.append(transition)
-            if (window := target.schedule.active_window(now, sun_times)) is None:
+            if (window := schedule.active_window(now, sun_times)) is None:
                 continue
-        active = ActivePreset(
-            window.start.timestamp(),
-            target.created_at,
-            entry_id,
-            target.light,
-            target.schedule.preset,
-            window.span_days,
-        )
-        current = desired.get(target.preset_select)
-        if current is None or active.priority > current.priority:
-            desired[target.preset_select] = active
+        started_at = window.start.timestamp()
+        for target in schedule.targets:
+            active = ActivePreset(
+                started_at,
+                entry.created_at,
+                entry_id,
+                target.light,
+                target.preset,
+                window.span_days,
+                schedule.is_default,
+            )
+            current = desired.get(target.preset_select)
+            if current is None or active.priority > current.priority:
+                desired[target.preset_select] = active
     return desired, min(transitions, key=datetime.timestamp, default=None)
 
 
-def _controller_windows(
-    controller: str,
-    schedules: Mapping[str, ScheduledLight],
+def _calendar_windows(
+    schedules: Mapping[str, _ScheduleEntry],
     automation_windows: Mapping[str, Window],
     zone: ZoneInfo,
     sun_times: SunTimes,
@@ -159,15 +170,20 @@ def _controller_windows(
     # A nightly window can span midnight. Look back far enough to find the
     # original start of a window overlapping the query, including clock changes.
     cursor = start - _WINDOW_LOOKBACK
-    interval_start = cursor
-    current = None
+    intervals: dict[str, tuple[datetime, ActivePreset]] = {}
     while True:
         desired, next_transition = _plan_at(
-            schedules, automation_windows, cursor.astimezone(zone), sun_times
+            schedules,
+            automation_windows,
+            cursor.astimezone(zone),
+            sun_times,
+            include_defaults=False,
         )
-        winner = desired.get(controller)
-        if winner != current:
-            if current is not None and cursor > start:
+        for controller, (interval_start, current) in list(intervals.items()):
+            if desired.get(controller) == current:
+                continue
+            del intervals[controller]
+            if cursor > start:
                 yield PlannedPreset(
                     interval_start,
                     cursor,
@@ -176,15 +192,18 @@ def _controller_windows(
                     current.preset,
                     schedules[current.entry_id].schedule.name,
                 )
-            if cursor >= end:
-                return
-            current = winner
-            interval_start = cursor
+        if cursor < end:
+            for controller, winner in desired.items():
+                intervals.setdefault(controller, (cursor, winner))
+
+        # Only follow intervals already overlapping the query after its end.
+        if cursor >= end and not intervals:
+            return
 
         if next_transition is None:
             return
         cursor = next_transition.astimezone(UTC)
-        if current is None and cursor >= end:
+        if not intervals and cursor >= end:
             return
 
 
@@ -193,7 +212,7 @@ class Scheduler:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
-        self._schedules: dict[str, ScheduledLight] = {}
+        self._schedules: dict[str, _ScheduleEntry] = {}
         self._applied: dict[str, ActivePreset] = {}
         self._failures: dict[str, str] = {}
         self._store: Store[dict[str, str]] = Store(hass, 1, f"{DOMAIN}.active_lights")
@@ -209,7 +228,12 @@ class Scheduler:
 
     async def async_load(self) -> None:
         """Restore pending shutoffs and the last automation window per schedule."""
-        self._owned = await self._store.async_load() or {}
+        owned = await self._store.async_load() or {}
+        registry = er.async_get(self.hass)
+        self._owned = {
+            entity_registry_id(registry, controller): entity_registry_id(registry, light)
+            for controller, light in owned.items()
+        }
         saved = await self._automation_store.async_load() or {}
         self._automation_windows = {
             entry_id: Window(
@@ -227,23 +251,14 @@ class Scheduler:
         if end <= start:
             return []
         zone = ZoneInfo(self.hass.config.time_zone)
-        sun_times = _local_sun_times(self.hass, zone)
-        controllers: dict[str, dict[str, ScheduledLight]] = defaultdict(dict)
-        for entry_id, target in self._schedules.items():
-            controllers[target.preset_select][entry_id] = target
         return sorted(
-            (
-                window
-                for controller, schedules in controllers.items()
-                for window in _controller_windows(
-                    controller,
-                    schedules,
-                    self._automation_windows,
-                    zone,
-                    sun_times,
-                    start,
-                    end,
-                )
+            _calendar_windows(
+                self._schedules,
+                self._automation_windows,
+                zone,
+                _local_sun_times(self.hass, zone),
+                start,
+                end,
             ),
             key=lambda window: (window.start, window.controller),
         )
@@ -257,6 +272,7 @@ class Scheduler:
             self._automation_windows,
             now.astimezone(zone),
             _local_sun_times(self.hass, zone),
+            include_defaults=False,
         )
         start = now if desired else transition
         if start is None:
@@ -280,14 +296,12 @@ class Scheduler:
             self._timer = None
 
     @callback
-    def async_set(
-        self, entry_id: str, created_at: float, schedule: Schedule, light: str, preset: str
-    ) -> None:
+    def async_set(self, entry_id: str, created_at: float, schedule: Schedule) -> None:
         """Add or edit a schedule."""
         previous = self._schedules.get(entry_id)
-        target = ScheduledLight(schedule, light, preset, created_at)
-        self._schedules[entry_id] = target
-        if schedule.start != EVENT_AUTOMATION or (previous is not None and previous != target):
+        entry = _ScheduleEntry(schedule, created_at)
+        self._schedules[entry_id] = entry
+        if schedule.start != EVENT_AUTOMATION or (previous is not None and previous != entry):
             self._forget_automation_window(entry_id)
         async_dispatcher_send(self.hass, SIGNAL_SCHEDULES_CHANGED)
         self.async_request_refresh()
@@ -302,8 +316,8 @@ class Scheduler:
 
     async def async_set_automation_state(self, entry_id: str, active: bool) -> None:
         """Start an eligible automation schedule or end its current window early."""
-        target = self._schedules.get(entry_id)
-        if target is None or target.schedule.start != EVENT_AUTOMATION:
+        entry = self._schedules.get(entry_id)
+        if entry is None or entry.schedule.start != EVENT_AUTOMATION:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="schedule_requires_automation",
@@ -316,7 +330,7 @@ class Scheduler:
         already_active = current is not None and current.start <= instant < current.end
         if active != already_active:
             if active:
-                window = target.schedule.automation_window(now, _local_sun_times(self.hass, zone))
+                window = entry.schedule.automation_window(now, _local_sun_times(self.hass, zone))
                 if window is None:
                     return
                 self._automation_windows[entry_id] = Window(

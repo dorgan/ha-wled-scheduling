@@ -8,6 +8,12 @@ from homeassistant.helpers import entity_registry as er
 WLED_DOMAIN = "wled"
 
 
+def entity_registry_id(registry: er.EntityRegistry, reference: str) -> str:
+    """Use the stable registry ID for a saved entity reference when possible."""
+    entry = registry.async_get(reference)
+    return entry.id if entry is not None else reference
+
+
 def controller_light(
     hass: HomeAssistant, registry: er.EntityRegistry, controller_entry: er.RegistryEntry
 ) -> er.RegistryEntry | None:

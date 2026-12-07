@@ -36,7 +36,7 @@ from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from custom_components.wled_schedule import scheduler
+from custom_components.wled_schedule import calendar as schedule_calendar, scheduler
 from custom_components.wled_schedule.const import (
     CONF_END_EVENT,
     CONF_START_EVENT,
@@ -238,6 +238,7 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         entry=None,
         presets=PRESET_NAMES,
         events=None,
+        controller_presets=None,
     ):
         context = {"source": SOURCE_USER}
         if entry is not None:
@@ -246,9 +247,11 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         result = await manager.async_init(DOMAIN, context=context)
         self.assertEqual(result["step_id"], context["source"])
         events = events or {}
+        lights = list(controller_presets) if controller_presets else [light]
+        self.assertTrue(result["data_schema"].schema["light_entity_ids"].config["multiple"])
         result = await manager.async_configure(
             result["flow_id"],
-            {"name": name, "light_entity_id": light, "date_type": date_type} | events,
+            {"name": name, "light_entity_ids": lights, "date_type": date_type} | events,
         )
         self.assertEqual(result["step_id"], date_type)
         fields = result["data_schema"].schema
@@ -258,9 +261,21 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             "off_time" in fields, events.get(CONF_END_EVENT, EVENT_TIME) == EVENT_TIME
         )
-        preset_options = fields["preset"].config["options"]
-        self.assertCountEqual(preset_options, presets)
+        if date_type == "default":
+            self.assertTrue({"holiday", "start_date", "end_date"}.isdisjoint(fields))
+        if controller_presets:
+            self.assertNotIn("preset", fields)
+        else:
+            self.assertCountEqual(fields["preset"].config["options"], presets)
         result = await manager.async_configure(result["flow_id"], timing)
+        if controller_presets:
+            for controller, preset in controller_presets.values():
+                self.assertEqual(result["step_id"], "preset")
+                self.assertIn(controller.name, result["description_placeholders"]["controller"])
+                self.assertCountEqual(
+                    result["data_schema"].schema["preset"].config["options"], controller.presets
+                )
+                result = await manager.async_configure(result["flow_id"], {"preset": preset})
         await self.hass.async_block_till_done()
         if entry is not None:
             self.assertEqual(result["type"], FlowResultType.ABORT)
@@ -308,17 +323,32 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             "preset": "Candy Cane",
             "off_time": "23:00:00",
         }
-        entry = await self.configure(winter | {"on_time": "16:00:00"}, name="Winter")
-        # A config entry saved before solar schedules had no event fields.
-        self.hass.config_entries.async_update_entry(
-            entry,
-            data={
-                key: value
-                for key, value in entry.data.items()
-                if key not in {CONF_START_EVENT, CONF_END_EVENT}
+        # Older entries stored a single controller at the top level and fixed times.
+        registry = er.async_get(self.hass)
+        entry = ConfigEntry(
+            domain=DOMAIN,
+            unique_id=None,
+            data=winter
+            | {
+                "name": "Winter",
+                "date_type": "holiday",
+                "on_time": "16:00:00",
+                "light_entity_id": LIGHT,
+                "light_registry_id": registry.async_get(LIGHT).id,
+                "preset_entity_id": PRESET,
+                "preset_registry_id": registry.async_get(PRESET).id,
             },
+            options={},
+            title="Winter",
+            version=1,
+            minor_version=1,
+            source=SOURCE_USER,
+            discovery_keys={},
+            subentries_data=(),
         )
+        await self.hass.config_entries.async_add(entry)
         await self.hass.async_block_till_done()
+        self.assertEqual(entry.state, ConfigEntryState.LOADED)
         events = await self.calendar_events(start, end)
         fixed_start = local_day.replace(hour=16).astimezone(timezone.utc)
         self.assertEqual(events[0]["start"], fixed_start.isoformat())
@@ -329,6 +359,10 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.entry_id, entry.entry_id)
         self.assertEqual(updated.data[CONF_START_EVENT], EVENT_SUNSET)
         self.assertNotIn("on_time", updated.data)
+        self.assertEqual(
+            [(target["light_entity_id"], target["preset"]) for target in updated.data["targets"]],
+            [(LIGHT, "Candy Cane")],
+        )
         await self.configure(
             {
                 "start_date": local_day.date().isoformat(),
@@ -534,6 +568,80 @@ class HomeAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.controller.writes, [{"on": True}, {"ps": 1}, {"ps": 2}, {"ps": 1}, {"on": False}]
         )
         self.assertEqual(patio.writes, [{"on": True}, {"ps": 1}, {"on": False}])
+
+    async def test_holiday_uses_each_controllers_preset_and_then_resumes_daily_defaults(self):
+        self.use_test_clock("2030-12-24T17:00:00")
+        self.enterContext(
+            patch.object(schedule_calendar, "dt_util", SimpleNamespace(now=lambda: self.now))
+        )
+        tracker = self.enterContext(
+            patch.object(scheduler, "async_track_point_in_utc_time", return_value=lambda: None)
+        )
+        roof = self.controller
+        roof.presets = ("Warm White", "Candy Cane")
+        patio = FakeWLED(name="Patio", mac="001122334466", presets=("Icy Blue", "Soft White"))
+        patio_light = "light.patio_main"
+        await self.start_home_assistant()
+        await self.add_controller("patio.invalid", patio)
+        await self.hass.async_block_till_done()
+
+        await self.configure(
+            {"on_time": "19:30:00", "off_time": "22:00:00"},
+            date_type="default",
+            name="Everyday lights",
+            controller_presets={LIGHT: (roof, "Warm White"), patio_light: (patio, "Soft White")},
+        )
+        self.assertNotIn("message", self.hass.states.get(CALENDAR).attributes)
+        holiday = {"on_time": "19:00:00", "off_time": "21:00:00"}
+        await self.configure(
+            holiday | {"holiday": "christmas_eve", "preset": "Candy Cane", "on_time": "20:00:00"},
+            name="Christmas Eve roof",
+            presets=roof.presets,
+        )
+        entry = await self.configure(
+            holiday | {"holiday": "christmas"},
+            name="Christmas",
+            controller_presets={LIGHT: (roof, "Candy Cane"), patio_light: (patio, "Icy Blue")},
+        )
+        self.assertEqual(
+            [(target["light_entity_id"], target["preset"]) for target in entry.data["targets"]],
+            [(LIGHT, "Candy Cane"), (patio_light, "Icy Blue")],
+        )
+
+        events = await self.calendar_events("2030-12-24T00:00:00+00:00", "2030-12-27T00:00:00+00:00")
+        self.assertCountEqual(
+            [(event["summary"], event["start"], event["end"]) for event in events],
+            [
+                ("Roof · Candy Cane", "2030-12-24T20:00:00+00:00", "2030-12-24T21:00:00+00:00"),
+                ("Roof · Candy Cane", "2030-12-25T19:00:00+00:00", "2030-12-25T21:00:00+00:00"),
+                ("Patio · Icy Blue", "2030-12-25T19:00:00+00:00", "2030-12-25T21:00:00+00:00"),
+            ],
+        )
+
+        for value, roof_preset, patio_preset in (
+            ("2030-12-24T19:30:00", 1, 2),
+            ("2030-12-24T20:00:00", 2, 2),
+            ("2030-12-24T21:00:00", 1, 2),
+            ("2030-12-24T22:00:00", None, None),
+            ("2030-12-25T19:00:00", 2, 1),
+            ("2030-12-25T19:30:00", 2, 1),
+            ("2030-12-25T21:00:00", 1, 2),
+            ("2030-12-25T22:00:00", None, None),
+            ("2030-12-26T19:30:00", 1, 2),
+            ("2030-12-26T22:00:00", None, None),
+        ):
+            with self.subTest(transition=value):
+                self.now = datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+                _, callback, scheduled = tracker.call_args.args
+                self.assertEqual(scheduled, self.now)
+                callback(scheduled)
+                await self.hass.async_block_till_done()
+                self.assertEqual(roof.preset if roof.on else None, roof_preset)
+                self.assertEqual(patio.preset if patio.on else None, patio_preset)
+                if value == "2030-12-24T19:30:00":
+                    self.assertEqual(
+                        self.hass.states.get(CALENDAR).attributes["message"], "Roof · Candy Cane"
+                    )
 
     async def test_calendar_reflects_schedule_edits_and_disabled_entries(self):
         self.use_test_clock("2030-12-25T17:00:00")

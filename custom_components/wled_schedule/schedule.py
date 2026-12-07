@@ -13,6 +13,8 @@ from pyluach.dates import GregorianDate, HebrewDate
 from .const import (
     CONF_END_EVENT,
     CONF_START_EVENT,
+    CONF_TARGETS,
+    DATE_DEFAULT,
     EVENT_AUTOMATION,
     EVENT_SUNRISE,
     EVENT_SUNSET,
@@ -92,6 +94,25 @@ class ScheduleValidationError(ValueError):
 
 
 @dataclass(frozen=True)
+class LightTarget:
+    """A WLED controller and the preset to apply to it."""
+
+    light: str
+    preset_select: str
+    preset: str
+
+
+@dataclass(frozen=True)
+class _DailyDates:
+    def ranges(self, year: int, future: bool) -> Iterator[DateRange]:
+        # Include the prior year for overnight windows and search through the
+        # next year for the first available solar event at high latitudes.
+        yield date(max(date.min.year, year - 1), 1, 1), date(
+            min(date.max.year, year + 1) if future else year, 12, 31
+        )
+
+
+@dataclass(frozen=True)
 class _OnceDates:
     start: date
     end: date
@@ -165,13 +186,11 @@ class Window:
 
 @dataclass(frozen=True)
 class Schedule:
-    """A light and preset with a daily window on the configured dates."""
+    """A set of WLED presets that share one daily window."""
 
     name: str
-    light_entity_id: str
-    preset_entity_id: str
-    preset: str
-    dates: _OnceDates | _AnnualDates | _HolidayDates
+    targets: tuple[LightTarget, ...]
+    dates: _DailyDates | _OnceDates | _AnnualDates | _HolidayDates
     start: time | SunEvent | Literal["automation"]
     end: time | SunEvent
 
@@ -190,13 +209,16 @@ class Schedule:
             raise ScheduleValidationError(CONF_END_EVENT, "equal_events")
         return cls(
             name=_required_text(data, "name"),
-            light_entity_id=_required_text(data, "light_entity_id"),
-            preset_entity_id=_required_text(data, "preset_entity_id"),
-            preset=_required_text(data, "preset", preserve_whitespace=True),
+            targets=read_light_targets(data),
             dates=_read_dates(data),
             start=start,
             end=end,
         )
+
+    @property
+    def is_default(self) -> bool:
+        """Return whether the schedule applies outside dated windows."""
+        return isinstance(self.dates, _DailyDates)
 
     def active_window(self, now: datetime, sun_times: SunTimes | None = None) -> Window | None:
         """Return the latest active window in the timezone of now."""
@@ -337,6 +359,31 @@ def _required_text(
     raise ScheduleValidationError(field, "required")
 
 
+def read_light_targets(data: Mapping[str, object]) -> tuple[LightTarget, ...]:
+    """Read a list of WLED controllers or an older single-controller entry."""
+    values = data.get(CONF_TARGETS, (data,))
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ScheduleValidationError(CONF_TARGETS, "required")
+
+    targets: list[LightTarget] = []
+    controllers: set[str] = set()
+    for value in values:
+        if not isinstance(value, Mapping):
+            raise ScheduleValidationError(CONF_TARGETS, "invalid_light")
+        light_field = "light_registry_id" if value.get("light_registry_id") else "light_entity_id"
+        preset_field = "preset_registry_id" if value.get("preset_registry_id") else "preset_entity_id"
+        target = LightTarget(
+            light=_required_text(value, light_field),
+            preset_select=_required_text(value, preset_field),
+            preset=_required_text(value, "preset", preserve_whitespace=True),
+        )
+        if target.preset_select in controllers:
+            raise ScheduleValidationError(CONF_TARGETS, "invalid_light")
+        controllers.add(target.preset_select)
+        targets.append(target)
+    return tuple(targets)
+
+
 def _read_boundary(
     data: Mapping[str, object], event_field: str, time_field: str
 ) -> time | SunEvent:
@@ -389,8 +436,12 @@ def _read_offset(data: Mapping[str, object], field: str) -> int:
     raise ScheduleValidationError(field, "invalid_offset")
 
 
-def _read_dates(data: Mapping[str, object]) -> _OnceDates | _AnnualDates | _HolidayDates:
+def _read_dates(
+    data: Mapping[str, object],
+) -> _DailyDates | _OnceDates | _AnnualDates | _HolidayDates:
     date_type = data.get("date_type")
+    if date_type == DATE_DEFAULT:
+        return _DailyDates()
     if date_type == "holiday":
         holiday = data.get("holiday")
         if not isinstance(holiday, str) or holiday not in _HOLIDAY_RULES:

@@ -4,7 +4,7 @@ import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from custom_components.wled_schedule.schedule import Schedule, ScheduleValidationError
+from custom_components.wled_schedule.schedule import LightTarget, Schedule, ScheduleValidationError
 
 ZONE = ZoneInfo("America/New_York")
 
@@ -28,6 +28,43 @@ def schedule(**values):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_default_schedule_runs_every_day_across_the_new_year(self):
+        rule = schedule(date_type="default", off_time="01:30")
+        self.assertTrue(rule.is_default)
+        self.assertFalse(schedule().is_default)
+        window = rule.active_window(local("2027-01-01T01:00"))
+        self.assertEqual(window.start, local("2026-12-31T17:30"))
+        self.assertEqual(window.end, local("2027-01-01T01:30"))
+        self.assertEqual(
+            rule.next_transition(local("2027-01-01T01:30")), local("2027-01-01T17:30")
+        )
+
+    def test_schedule_reads_distinct_controller_presets_with_stable_registry_ids(self):
+        roof = {
+            "light_entity_id": "light.roof",
+            "light_registry_id": "roof-light",
+            "preset_entity_id": "select.roof_preset",
+            "preset_registry_id": "roof-select",
+            "preset": " Winter chase ",
+        }
+        garden = {
+            "light_entity_id": "light.garden",
+            "preset_entity_id": "select.garden_preset",
+            "preset": "Winter twinkle",
+        }
+        rule = schedule(targets=[roof, garden])
+        self.assertEqual(
+            rule.targets,
+            (
+                LightTarget("roof-light", "roof-select", " Winter chase "),
+                LightTarget("light.garden", "select.garden_preset", "Winter twinkle"),
+            ),
+        )
+        with self.assertRaises(ScheduleValidationError):
+            schedule(targets=[roof, roof])
+        with self.assertRaises(ScheduleValidationError):
+            schedule(targets=[])
+
     def test_fixed_holidays_and_weekday_rules(self):
         holidays = {
             "valentines_day": "2027-02-14",
@@ -301,4 +338,6 @@ class ScheduleTests(unittest.TestCase):
     def test_preset_name_keeps_device_whitespace(self):
         rule = schedule(name="  Roof lights  ", preset=" Holiday Chase ")
         self.assertEqual(rule.name, "Roof lights")
-        self.assertEqual(rule.preset, " Holiday Chase ")
+        self.assertEqual(
+            rule.targets, (LightTarget("light.roof", "select.roof_preset", " Holiday Chase "),)
+        )

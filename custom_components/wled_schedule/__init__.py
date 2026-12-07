@@ -1,4 +1,6 @@
-"""Schedule holiday and custom lighting on existing WLED controllers."""
+"""Schedule holiday, custom, and everyday lighting on WLED controllers."""
+
+from dataclasses import replace
 
 import voluptuous as vol
 
@@ -6,13 +8,15 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.start import async_at_started
 
 from .const import DOMAIN
-from .schedule import Schedule, ScheduleValidationError
+from .schedule import LightTarget, Schedule, ScheduleValidationError
 from .scheduler import Scheduler
+from .wled import entity_registry_id
 
 _SERVICE_ACTIVATE = "activate"
 _SERVICE_DEACTIVATE = "deactivate"
@@ -83,10 +87,17 @@ async def _async_update_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 def _register_schedule(hass: HomeAssistant, entry: ConfigEntry) -> None:
     scheduler: Scheduler = hass.data[DOMAIN]
     schedule = Schedule.from_data(entry.data)
+    registry = er.async_get(hass)
+    targets = tuple(
+        LightTarget(
+            entity_registry_id(registry, target.light),
+            entity_registry_id(registry, target.preset_select),
+            target.preset,
+        )
+        for target in schedule.targets
+    )
     scheduler.async_set(
         entry.entry_id,
         entry.created_at.timestamp(),
-        schedule,
-        entry.data.get("light_registry_id") or schedule.light_entity_id,
-        entry.data.get("preset_registry_id") or schedule.preset_entity_id,
+        replace(schedule, targets=targets),
     )
