@@ -9,5 +9,5 @@
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/dorgan/ha-wled-scheduling/issues",
   "requirements": ["pyluach==2.3.0"],
-  "version": "0.7.0"
+  "version": "0.8.0"
 }
